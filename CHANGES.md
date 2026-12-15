@@ -56,6 +56,9 @@ MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream
 - engine: the kept sessions' run id also hashes the environment settings that change what a step computes (`main.cpp`
   `run_id`: exactness, expert re-routing, wide and copy steps, the reductions' layout, `DSGB10_REUSE_EXACT`); a start
   with any of them changed reused states computed under the old ones. After MiaAI-Lab's fork.
+- engine: with `DSGB10_EXACT_SOLO` set, `DSGB10_NORM_EXACT` still acts in the batch graph's 9..16-row steps (`model.cu`
+  `norm_nt`; the mask turned it off there, so a session decoded beside others got other rows than alone). Upstream
+  PR #19 (grisetio), its engine and docs lines.
 
 ---
 
