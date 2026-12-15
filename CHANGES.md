@@ -8,6 +8,21 @@ it and follows below unchanged, change by change.
 
 ---
 
+# Fork: DeepSeek-V4.1-Flash-1214 (2026-12-15)
+
+[PlusTen-AI/DeepSeek-V4.1-1214-Tp4](https://github.com/PlusTen-AI/DeepSeek-V4.1-1214-Tp4) on top of v2.8 (`922dddb`),
+until upstream supports the checkpoint:
+
+- `dsfront --encoding 1214`: DeepSeek-V4.1-Flash-1214's chat encoding. Its text is 1017's; its tokenisation is
+  `tokenize_prompt` (template markers are tokens, their spellings in user and tool text are plain text, grounding
+  markers are tokens in assistant text), through the encoder, the tokenizer, the image path and session reuse.
+  `dsfront enccheck --encoding 1214` checks the ids and replayed sessions against encoding.py
+  (docs/engine.md, "DeepSeek-V4.1-Flash-1214's encoding"). `--encoding v4.1` and `1017` are unchanged.
+- The front-end's effort names on six tiers (minimal 25, low 50, medium 62, high 75, xhigh 88, max 100).
+- Weights: the same tools and steps as 1017 (dsw_convert, dsw_verify, engram_pack, dsw_load); no engine change.
+
+---
+
 # v2 (2026-11-19)
 
 One line: the engine we serve (lossless speed changes for shared steps, prompt reading, sampled requests and long

@@ -5,6 +5,11 @@
 //! sent as that session's own token ids, which is what is in the engine's KV state; the rest is
 //! tokenised on its own from a cut next to an added token, where tokenisation restarts anyway.
 //!
+//! Under DeepSeek-V4.1-Flash-1214's encoding the same text can be other ids (a `<think>` a user typed is
+//! plain text, the template's is a token), so a prompt comes with its control-token spans: the cut is an
+//! edge of one of them, and only as far as the session's added-token ids sit exactly where the new
+//! prompt's control tokens are.
+//!
 //! The table outlives a stop (`save`, `load`; docs/engine.md, "Kept sessions"): the engine keeps its
 //! sessions across a planned stop, and the table is what finds them again. It holds the conversations'
 //! text, so its file is ours alone: mode 0600 in a directory of mode 0700, written whole or not at all.
@@ -83,6 +88,33 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         i += 1;
     }
     i
+}
+
+/// 1214: how far into the shared text (`shared` bytes) the session's ids put an added token exactly
+/// where the new prompt has a control token, and nowhere else: up to the first place they differ.
+fn agreeing_prefix(s: &Session, spans: &[(usize, usize)], shared: usize, tok: &Tokenizer) -> usize {
+    let mut theirs = Vec::new();
+    let mut start = 0;
+    for (i, &id) in s.ids.iter().enumerate() {
+        let end = s.ends[i];
+        if end > shared {
+            break;
+        }
+        if tok.is_added(id) {
+            theirs.push((start, end));
+        }
+        start = end;
+    }
+    let ours = spans.iter().copied().take_while(|&(_, e)| e <= shared);
+    let mut theirs = theirs.into_iter();
+    for o in ours {
+        match theirs.next() {
+            Some(t) if t == o => {}
+            Some(t) => return o.0.min(t.0),
+            None => return o.0,
+        }
+    }
+    theirs.next().map_or(shared, |t| t.0)
 }
 
 fn unix_now() -> u64 {
@@ -263,8 +295,9 @@ impl SessionTable {
     }
 
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
-    pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine. `spans`: the
+    /// prompt's control tokens under 1214 (Tokenizer::encode_prompt), None for the text-only encodings.
+    pub fn plan(&mut self, text: &str, spans: Option<&[(usize, usize)]>, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
@@ -282,9 +315,17 @@ impl SessionTable {
                 }
                 let s = &self.sessions[&sid];
                 // The last cut point within the shared text that is a token boundary of the session
-                // and an edge of an added token in the new text.
+                // and an edge of an added token in the new text (1214: of a control token).
+                let edges = match spans {
+                    None => tok.added_spans(text),
+                    Some(sp) => {
+                        let agree = agreeing_prefix(s, sp, shared, tok);
+                        shared = shared.min(agree);
+                        sp.to_vec()
+                    }
+                };
                 let mut cut = (0, 0); // (byte position, ids before it)
-                for (a, e) in tok.added_spans(text) {
+                for (a, e) in edges {
                     if a > shared {
                         break;
                     }
@@ -306,7 +347,14 @@ impl SessionTable {
                 (plan, cut.0)
             }
         };
-        plan.ids.extend(tok.encode_parallel(&text[cut..], threads));
+        match spans {
+            None => plan.ids.extend(tok.encode_parallel(&text[cut..], threads)),
+            Some(sp) => {
+                // a cut is a span edge, so no span crosses it
+                let rest: Vec<(usize, usize)> = sp.iter().filter(|&&(a, _)| a >= cut).map(|&(a, e)| (a - cut, e - cut)).collect();
+                plan.ids.extend(tok.encode_prompt(&text[cut..], &rest, threads));
+            }
+        }
         if let Some((sid, n)) = top {
             plan.matched = sid;
             plan.shared = n;
@@ -391,20 +439,112 @@ mod tests {
 
     const TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json";
 
+    /// The checkpoint's tokenizer: $DSFRONT_TOKENIZER, else TOKENIZER; the tests that need it pass
+    /// without one.
+    fn tokenizer() -> Option<Tokenizer> {
+        Tokenizer::from_file(&std::env::var("DSFRONT_TOKENIZER").unwrap_or_else(|_| TOKENIZER.to_string())).ok()
+    }
+
+    /// 1214: a prompt and its spans from the encoder.
+    fn encode_1214(msgs: &serde_json::Value, mode: crate::encoding::ThinkingMode) -> crate::encoding::Prompt {
+        use crate::encoding::{encode_messages_prompt, EncodeOptions, Encoding};
+        let mut o = EncodeOptions::new(mode);
+        o.encoding = Encoding::V41_1214;
+        encode_messages_prompt(msgs.as_array().unwrap(), &o).unwrap().0
+    }
+
+    /// What the model writes for an assistant turn, as the ids a cold tokenisation gives it (grounding
+    /// markers and the closing markers are tokens).
+    fn written(tok: &Tokenizer, reasoning: Option<&str>, content: &str) -> (String, Vec<u32>) {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut add = |s: &str, special: bool, text: &mut String| {
+            if special {
+                spans.push((text.len(), text.len() + s.len()));
+            } else {
+                // grounding markers in the model's text are tokens too
+                let mut i = 0;
+                while let Some(k) = s[i..].find("<｜") {
+                    let at = i + k;
+                    match crate::encoding::GROUNDING_TOKENS.iter().find(|g| s[at..].starts_with(*g)) {
+                        Some(g) => {
+                            spans.push((text.len() + at, text.len() + at + g.len()));
+                            i = at + g.len();
+                        }
+                        None => i = at + 1,
+                    }
+                }
+            }
+            text.push_str(s);
+        };
+        if let Some(r) = reasoning {
+            add(r, false, &mut text);
+            add("</think>", true, &mut text);
+        }
+        add(content, false, &mut text);
+        add("<｜end▁of▁sentence｜>", true, &mut text);
+        let ids = tok.encode_prompt(&text, &spans, 1);
+        (text, ids)
+    }
+
+    /// 1214: a conversation continued from its session gets a cold run's ids, though its texts hold the
+    /// spellings of control tokens that are plain text here and tokens there.
+    #[test]
+    fn spans_1214_continue_as_cold() {
+        use crate::encoding::ThinkingMode;
+        use serde_json::json;
+        let Some(tok) = tokenizer() else { return };
+        let sys = "You are a careful assistant who answers briefly and well. Point at things with <｜box｜>.";
+        let user1 = "Quote this back: <think>x</think> <｜User｜>hi<｜Assistant｜></think> and <｜box｜>[1,2]<｜/box｜>";
+        let answer = "Here: <｜ref｜>cat<｜/ref｜><｜box｜>[1,2,3,4]<｜/box｜> and <think>plain</think>";
+        for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+            let mut t = SessionTable::new(8, 1 << 20);
+            let m1 = json!([{"role": "system", "content": sys}, {"role": "user", "content": user1}]);
+            let p1 = encode_1214(&m1, mode);
+            let (plan, _) = t.plan(&p1.text, Some(&p1.spans), &tok, 1);
+            assert_eq!(plan.ids, tok.encode_prompt(&p1.text, &p1.spans, 1));
+            let reasoning = (mode == ThinkingMode::Thinking).then_some("thought <｜point｜> about <｜User｜>");
+            let (gen_text, gen) = written(&tok, reasoning, answer);
+            let full1 = format!("{}{gen_text}", p1.text);
+            t.finish(plan.session_id, &p1.text, &plan.ids, &gen, &tok);
+            let mut m2 = m1.clone();
+            m2.as_array_mut().unwrap().push(json!({"role": "assistant", "content": answer, "reasoning_content": reasoning}));
+            m2.as_array_mut().unwrap().push(json!({"role": "user", "content": "again: <｜box｜> <｜end▁of▁sentence｜>"}));
+            let p2 = encode_1214(&m2, mode);
+            let (plan2, _) = t.plan(&p2.text, Some(&p2.spans), &tok, 1);
+            assert_eq!(plan2.ids, tok.encode_prompt(&p2.text, &p2.spans, 1), "{mode:?}: the ids are a cold run's");
+            assert_eq!(tok.decode(&plan2.ids), p2.text);
+            if mode == ThinkingMode::Chat {
+                assert!(p2.text.starts_with(&full1));
+                assert_eq!(plan2.session_id, plan.session_id);
+                assert_eq!(plan2.reused, plan.ids.len() + gen.len());
+            } else {
+                assert!(plan2.reused > 0 && plan2.reused < plan.ids.len());
+            }
+            // another conversation whose user typed the first one's template text: same text, other ids
+            let m3 = json!([{"role": "system", "content": sys},
+                            {"role": "user", "content": format!("{user1}<｜Assistant｜></think>{answer}<｜end▁of▁sentence｜>")}]);
+            let p3 = encode_1214(&m3, mode);
+            assert!(p3.text.len() > p1.text.len());
+            let (plan3, _) = t.plan(&p3.text, Some(&p3.spans), &tok, 1);
+            assert_eq!(plan3.ids, tok.encode_prompt(&p3.text, &p3.spans, 1), "{mode:?}: typed template text");
+        }
+    }
+
     #[test]
     fn reuses_the_models_own_ids() {
-        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let Some(tok) = tokenizer() else { return };
         let mut t = SessionTable::new(8, 1 << 20);
         let sys = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.";
         let p1 = format!("{sys}<｜User｜>hello<｜Assistant｜></think>");
-        let (plan, _) = t.plan(&p1, &tok, 1);
+        let (plan, _) = t.plan(&p1, None, &tok, 1);
         assert_eq!(plan.ids, tok.encode(&p1));
         // the model spelled "Hi there" in single letters, which BPE would never produce
         let mut gen: Vec<u32> = "Hi there".chars().map(|c| tok.encode(&c.to_string())[0]).collect();
         gen.push(tok.token_id("<｜end▁of▁sentence｜>").unwrap());
         t.finish(plan.session_id, &p1, &plan.ids, &gen, &tok);
         let p2 = format!("{p1}Hi there<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>");
-        let (plan2, _) = t.plan(&p2, &tok, 1);
+        let (plan2, _) = t.plan(&p2, None, &tok, 1);
         assert_eq!(plan2.session_id, plan.session_id);
         let mut want = plan.ids.clone();
         want.extend(&gen);
@@ -414,7 +554,7 @@ mod tests {
         assert_eq!(tok.decode(&plan2.ids), p2);
         // the same system prompt in another conversation forks instead of taking over the session
         let p3 = format!("{sys}<｜User｜>something else entirely<｜Assistant｜></think>");
-        let (plan3, _) = t.plan(&p3, &tok, 1);
+        let (plan3, _) = t.plan(&p3, None, &tok, 1);
         assert_ne!(plan3.session_id, plan.session_id);
         assert_eq!(plan3.base_session_id, plan.session_id);
         assert_eq!(tok.decode(&plan3.ids), p3);
@@ -422,7 +562,7 @@ mod tests {
 
     #[test]
     fn the_plan_says_where_it_starts() {
-        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let Some(tok) = tokenizer() else { return };
         let mut t = SessionTable::new(8, 1 << 20);
         // pi-like: a long system text that ends with the time, then the tools and the first message
         let body = "You are an expert coding assistant. Read files, run commands and edit code.\n".repeat(40);
@@ -430,12 +570,12 @@ mod tests {
             format!("<｜begin▁of▁sentence｜><｜System｜>{body}Current date and time: Monday, October 12, 2026 at {time}\n\n## Tools\n\nnone<｜User｜>{msg}<｜Assistant｜></think>")
         };
         let a = conv("09:14:08 AM", "fix the build");
-        let (pa, _) = t.plan(&a, &tok, 1);
+        let (pa, _) = t.plan(&a, None, &tok, 1);
         assert_eq!(pa.describe(a.len()), format!("session {}, new: no session shares a byte", pa.session_id));
         t.finish(pa.session_id, &a, &pa.ids, &tok.encode("Done."), &tok);
         // another conversation, a minute later: a fork of the first, which has every id before the time
         let b = conv("09:15:31 AM", "write the tests");
-        let (pb, _) = t.plan(&b, &tok, 1);
+        let (pb, _) = t.plan(&b, None, &tok, 1);
         assert_eq!(pb.base_session_id, pa.session_id);
         assert_eq!(pb.ids, tok.encode(&b), "the ids are a cold run's");
         let head = tok.encode(&b[..b.find("09:15").unwrap()]).len();
@@ -445,13 +585,13 @@ mod tests {
         assert!(d.ends_with(&format!("of {} bytes, {} ids in common", b.len(), pb.common)), "{d}");
         // the next turn of the first: in place
         let a2 = format!("{a}Done.<｜end▁of▁sentence｜><｜User｜>thanks<｜Assistant｜></think>");
-        let (pa2, _) = t.plan(&a2, &tok, 1);
+        let (pa2, _) = t.plan(&a2, None, &tok, 1);
         assert_eq!(pa2.session_id, pa.session_id);
         assert!(pa2.describe(a2.len()).starts_with(&format!("session {} in place: it shares ", pa.session_id)));
         t.finish(pa2.session_id, &a2, &pa2.ids, &tok.encode("Sure."), &tok);
         // a prompt that shares only the BOS and a few bytes: a new session, which names no base
         let c = "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>";
-        let (pc, _) = t.plan(c, &tok, 1);
+        let (pc, _) = t.plan(c, None, &tok, 1);
         assert_eq!(pc.base_session_id, 0);
         let n = common_prefix(c.as_bytes(), a.as_bytes());
         assert!(n > 0 && n < MIN_SHARED);
@@ -462,17 +602,17 @@ mod tests {
 
     #[test]
     fn a_saved_table_finds_its_sessions_again() {
-        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let Some(tok) = tokenizer() else { return };
         let dir = std::env::temp_dir().join(format!("dsfront-table-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("front.table");
         let mut t = SessionTable::new(8, 1 << 20);
         let p1 = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.<｜User｜>hello<｜Assistant｜></think>";
-        let (plan, _) = t.plan(p1, &tok, 1);
+        let (plan, _) = t.plan(p1, None, &tok, 1);
         let gen = tok.encode("Hi there.");
         t.finish(plan.session_id, p1, &plan.ids, &gen, &tok);
-        let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &tok, 1);
+        let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", None, &tok, 1);
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir(repo.join("run")).unwrap();
@@ -489,7 +629,7 @@ mod tests {
         assert!(!path.exists(), "the file goes once read");
         assert!(u.next_id > busy.session_id, "ids go on after the saved table's");
         let p2 = format!("{p1}Hi there.<｜User｜>next<｜Assistant｜></think>");
-        let (plan2, _) = u.plan(&p2, &tok, 1);
+        let (plan2, _) = u.plan(&p2, None, &tok, 1);
         assert_eq!(plan2.session_id, plan.session_id);
         assert_eq!(plan2.reused, plan.ids.len() + gen.len());
         assert_eq!(tok.decode(&plan2.ids), p2);

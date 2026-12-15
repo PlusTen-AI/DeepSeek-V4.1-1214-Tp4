@@ -2321,11 +2321,38 @@ agent's log.
     each change above to its usual suite.
   - **V4.1**: still 0 mismatches, both on the suite above and on a fresh one from `ENC=ref/encoding`.
   - **Not checked**: the SGLang path, since the kit has no 1017 encoding.
+- **DeepSeek-V4.1-Flash-1214's encoding** (2026-12-15, this fork), `dsfront serve --encoding 1214`.
+  The checkpoint (`deepseek-ai/DeepSeek-V4.1-Flash-1214` @ 1589ebaa) has 1017's config, tokenizer,
+  tensor names and shapes, and new values in every shard, the Engram tables included. Its encoding.py,
+  in ref/encoding-1214, renders 1017's text byte for byte (its test outputs are 1017's) and adds
+  `tokenize_prompt`: only the template's own markers are control tokens. A control token's spelling in
+  user, system, tool-result, reminder or tool-schema text is ordinary text, and in an assistant's content,
+  reasoning and tool arguments (keys and values) only the eight grounding markers
+  (`<｜box｜>`, `<｜/box｜>`, `<｜ref｜>`, `<｜/ref｜>`, `<｜point｜>`, `<｜/point｜>`, `<｜polygon｜>`,
+  `<｜/polygon｜>`) are tokens. So the encoder returns its text with the byte spans of its control
+  tokens (`encode_messages_prompt`, `Prompt`), the tokenizer encodes each span as its id and the text
+  between them with no added token at all (`Tokenizer::encode_prompt`, on several threads for a long
+  prompt), and the session table reuses a session's ids only as far as its added-token ids sit exactly
+  where the new prompt's control tokens are, cutting at an edge of one (session.rs). The image path
+  takes the spans too. The engine, the weight tools and the output side (decoding, the parsers) are
+  unchanged.
+  - **1214**: 0 mismatches on 6,759 encode cases (738 raise) and 4,009 parse cases (1,187 raise; 2,822
+    also streamed); the ids of all 6,021 prompts are tokenize_prompt's, and the 10.5 MB of them end to
+    end tokenise alike on 1 and 16 threads. 384 conversations replayed turn by turn through one session
+    table (1,732 turns, 433,769 ids taken from a session) give each turn a cold run's ids, the last
+    turn of each a new conversation whose user typed the first one's prompt text. gen_encoding_cases.py,
+    run with `ENC=ref/encoding-1214 TOKENIZER=.../tokenizer.json` (and the `tokenizers` package), adds
+    every control token's spelling in every field, images beside grounding markers, earlier prompts
+    quoted back and parallel tool calls with grounding arguments. encoding-1214's own test_encoding.py
+    passes (47 tests).
+  - **V4.1 and 1017**: still 0 mismatches, on suites from `ENC=ref/encoding` (6,201 and 4,009 cases)
+    and `ENC=ref/encoding-1017` (the counts above); their tokenisation is the code it was.
 
 ```
 dsfront tokcheck ~/dsgb10-data/frontend/tok_corpus.jsonl  # also tok_fuzz and tok_sweep: tools/gen_tokenizer_cases.py
 dsfront enccheck ~/dsgb10-data/frontend/enc_cases.jsonl   # tools/gen_encoding_cases.py
 dsfront enccheck ~/dsgb10-data/enc1017/1017/enc_cases.jsonl --encoding 1017   # ENC=ref/encoding-1017
+dsfront enccheck enc_cases.jsonl --encoding 1214 --tokenizer T   # ENC=ref/encoding-1214 TOKENIZER=T
 dsfront tokbench FILE                                     # tok/s at 1, 4 and 16 threads
 frontend/tools/fe_bench.py http://127.0.0.1:PORT KEYFILE  # against the mock engine, as above
 ```

@@ -15,7 +15,10 @@ reflects it. Since 2026-10-18 11:56 production serves
 update with the same architecture, config, tokenizer and tensors and new values in every shard, the Engram tables
 included. Its rank files and Engram shards are cut with the same tools, and dsfront follows its chat encoding with
 `--encoding 1017` ([engine § The front-end against its references](docs/engine.md#the-front-end-against-its-references-2026-10-11)).
-The served name is unchanged.
+The served name is unchanged. This fork ([PlusTen-AI/DeepSeek-V4.1-1214-Tp4](https://github.com/PlusTen-AI/DeepSeek-V4.1-1214-Tp4))
+serves [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at `1589ebaa` the same way:
+rank files and Engram shards cut with the same tools, and `--encoding 1214`, which tokenises the prompt as 1214's
+`tokenize_prompt` does (docs/engine.md, "DeepSeek-V4.1-Flash-1214's encoding").
 Since 2026-10-13 the figures to publish are measured on deepseek-ai's official checkpoint,
 [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) at `fb2764a5`: "Where it stands"
 below, with the SGLang kit measured on the same checkpoint the same day, and the reference hashes

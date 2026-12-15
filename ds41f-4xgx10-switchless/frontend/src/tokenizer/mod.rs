@@ -8,6 +8,10 @@
 //! 3. each piece's bytes go through BPE: repeatedly merge the adjacent pair with the lowest merge
 //!    rank, leftmost first.
 //! Decoding maps every id back to its bytes (added tokens to their text).
+//!
+//! `encode_prompt` is DeepSeek-V4.1-Flash-1214's `tokenize_prompt`: the encoder says where its control
+//! tokens are, each becomes its id, and the text between them is encoded with no added tokens at all
+//! (steps 2 and 3 only), so a special token's spelling in that text is ordinary text.
 
 mod pretok;
 mod unicode_tables;
@@ -213,6 +217,8 @@ pub struct Tokenizer {
     added_raw: Trie,
     added_norm: Trie,
     special: Vec<bool>,
+    /// ids of the added tokens (special or not)
+    added: Vec<bool>,
     token_ids: HashMap<String, u32>,
 }
 
@@ -269,11 +275,13 @@ impl Tokenizer {
             token_ids.insert(s.clone(), id);
         }
         let mut special = vec![false; max_id + 1];
+        let mut added = vec![false; max_id + 1];
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
         for t in &j.added_tokens {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
+            added[t.id as usize] = true;
             token_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
@@ -296,7 +304,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, added, token_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -309,6 +317,16 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// An added token's id (special or not).
+    pub fn is_added(&self, id: u32) -> bool {
+        self.added.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// The id of an added token, by its text.
+    pub fn added_id(&self, s: &str) -> Option<u32> {
+        self.token_id(s).filter(|&id| self.is_added(id))
     }
 
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -334,6 +352,132 @@ impl Tokenizer {
             self.added_norm.split(seg, &mut emit, &mut |id| out_cell.borrow_mut().push(id));
         };
         self.added_raw.split(text, &mut plain, &mut |id| out_cell.borrow_mut().push(id));
+    }
+
+    /// Encode `text` as ordinary text: pre-tokenise and BPE, no added token cut out (1214's literal
+    /// tokenizer, the reference's with `added_tokens` emptied).
+    pub fn encode_plain_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
+    /// DeepSeek-V4.1-Flash-1214's tokenize_prompt: each span of `spans` (byte ranges of `text`, in order,
+    /// not overlapping) is one added token, by its text; the text between spans is plain
+    /// (encode_plain_with). On several threads for a long text: contiguous runs of pieces, a long plain
+    /// stretch cut where a pre-token boundary is certain. A span that names no added token is encoded as
+    /// plain text (the server checks at start that the tokenizer has every control token).
+    pub fn encode_prompt(&self, text: &str, spans: &[(usize, usize)], threads: usize) -> Vec<u32> {
+        const CHUNK: usize = 1 << 16;
+        enum Item<'a> {
+            Plain(&'a str),
+            Token(u32),
+        }
+        let parallel = threads > 1 && text.len() >= 2 * CHUNK;
+        let target = (text.len() / threads.max(1)).max(CHUNK);
+        let mut items: Vec<Item> = Vec::with_capacity(2 * spans.len() + 1);
+        let mut at = 0;
+        for &(a, e) in spans {
+            if a > at {
+                items.push(Item::Plain(&text[at..a]));
+            }
+            match self.added_id(&text[a..e]) {
+                Some(id) => items.push(Item::Token(id)),
+                None if e > a => items.push(Item::Plain(&text[a..e])),
+                None => {}
+            }
+            at = e;
+        }
+        if at < text.len() {
+            items.push(Item::Plain(&text[at..]));
+        }
+        if !parallel {
+            let mut cache = Cache::default();
+            let mut out = Vec::with_capacity(text.len() / 3 + 16);
+            for it in &items {
+                match it {
+                    Item::Plain(s) => self.encode_plain_with(s, &mut cache, &mut out),
+                    Item::Token(id) => out.push(*id),
+                }
+            }
+            return out;
+        }
+        // cut long plain stretches, then deal the items out in contiguous runs of about `target` bytes
+        let mut fine: Vec<Item> = Vec::with_capacity(items.len());
+        for it in items {
+            match it {
+                Item::Plain(s) if s.len() >= 2 * CHUNK => {
+                    let mut from = 0;
+                    for c in self.plain_cuts(s, target) {
+                        fine.push(Item::Plain(&s[from..c]));
+                        from = c;
+                    }
+                    fine.push(Item::Plain(&s[from..]));
+                }
+                other => fine.push(other),
+            }
+        }
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let (mut start, mut bytes) = (0usize, 0usize);
+        for (i, it) in fine.iter().enumerate() {
+            bytes += match it {
+                Item::Plain(s) => s.len(),
+                Item::Token(_) => 1,
+            };
+            if bytes >= target {
+                runs.push((start, i + 1));
+                start = i + 1;
+                bytes = 0;
+            }
+        }
+        if start < fine.len() {
+            runs.push((start, fine.len()));
+        }
+        let mut parts: Vec<Vec<u32>> = vec![Vec::new(); runs.len()];
+        let fine = &fine;
+        std::thread::scope(|sc| {
+            for (part, &(a, e)) in parts.iter_mut().zip(&runs) {
+                sc.spawn(move || {
+                    let mut cache = Cache::default();
+                    for it in &fine[a..e] {
+                        match it {
+                            Item::Plain(s) => self.encode_plain_with(s, &mut cache, part),
+                            Item::Token(id) => part.push(*id),
+                        }
+                    }
+                });
+            }
+        });
+        parts.concat()
+    }
+
+    /// Cut points in plain text about `target` bytes apart, each after a newline that is followed by a
+    /// non-whitespace char (a piece boundary, as encode_parallel's).
+    fn plain_cuts(&self, text: &str, target: usize) -> Vec<usize> {
+        let b = text.as_bytes();
+        let mut cuts = Vec::new();
+        let mut pos = target;
+        while pos < b.len() {
+            let mut i = pos;
+            let mut found = None;
+            while i + 1 < b.len() {
+                if b[i] == b'\n' {
+                    let nb = b[i + 1];
+                    let ws = matches!(nb, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) || nb >= 0x80;
+                    if !ws {
+                        found = Some(i + 1);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            match found {
+                Some(c) => {
+                    cuts.push(c);
+                    pos = c + target;
+                }
+                None => break,
+            }
+        }
+        cuts
     }
 
     /// Encode a long text on several threads. Cuts only where a piece boundary is certain:

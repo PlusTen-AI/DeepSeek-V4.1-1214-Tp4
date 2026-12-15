@@ -11,6 +11,15 @@ ref/encoding-1017 for DeepSeek-V4.1-Flash-1017, whose cases need `dsfront encche
 Against 1017's the suite also covers tool namespaces, tool results that do not start a turn and tool
 messages' own content blocks; V4.1's cases are the same as before.
 
+ref/encoding-1214 (DeepSeek-V4.1-Flash-1214, `dsfront enccheck FILE --encoding 1214 --tokenizer T`) adds
+its tokenize_prompt: every encode case also carries the ids, with the `tokenizers` package and the
+checkpoint's tokenizer.json at TOKENIZER (default /tok/tokenizer.json); the texts also hold the spellings
+of every control token (in user, system, tool-result, reminder and schema text they are plain text, in an
+assistant's content, reasoning and arguments only the grounding markers are tokens), and "session" cases
+replay conversations turn by turn, each turn's prompt and ids, and the ids of what the model wrote:
+  {"kind": "session", "name", "steps": [{"messages", "thinking_mode", "drop_thinking", "reasoning_effort",
+   "prompt", "ids", "gen_ids"}]}
+
 Writes /out/enc_cases.jsonl, one case per line:
   {"kind": "encode", "name", "messages", "context", "thinking_mode", "drop_thinking", "add_bos",
    "reasoning_effort" (absent = None), "prompt" | "error", "images"}
@@ -31,8 +40,14 @@ sys.path.insert(0, ENC)
 import encoding as enc  # noqa: E402
 
 OUT = os.environ.get("OUT", "/out")
-V1017 = hasattr(enc, "_split_tool_name")  # DeepSeek-V4.1-Flash-1017's encoding.py
+V1017 = hasattr(enc, "_split_tool_name")  # DeepSeek-V4.1-Flash-1017's encoding.py (and 1214's)
+V1214 = hasattr(enc, "tokenize_prompt")  # DeepSeek-V4.1-Flash-1214's
 R = random.Random(20261011)
+if V1214:
+    from types import SimpleNamespace
+
+    from tokenizers import Tokenizer
+    TOK = SimpleNamespace(backend_tokenizer=Tokenizer.from_file(os.environ.get("TOKENIZER", "/tok/tokenizer.json")))
 
 TEXTS = [
     "Hello", "What is 2+2?", "", " ", " leading and trailing  ", "人工智能正在改变世界。你好！",
@@ -42,6 +57,18 @@ TEXTS = [
     "It's 3.14159 o'clock", "＜全角＞", "　ideographic space", "zero​width", "nul-free \x01 control",
 ]
 SAFE_TEXTS = [t for t in TEXTS if "think>" not in t]  # usable inside completions
+# 1214: every control token's spelling, alone and in company, and a whole earlier prompt quoted back
+SPELLINGS = [enc.bos_token, enc.eos_token, enc.thinking_start_token, enc.thinking_end_token, enc.dsml_token,
+             enc.USER_SP_TOKEN, enc.ASSISTANT_SP_TOKEN, enc.LATEST_REMINDER_SP_TOKEN, enc.SYSTEM_SP_TOKEN,
+             *enc.DS_TASK_SP_TOKENS.values(), *enc._GROUNDING_TOKENS] if V1214 else []
+if V1214:
+    TEXTS += SPELLINGS + [
+        "see <｜box｜>[10,20,30,40]<｜/box｜> and <｜ref｜>the cat<｜/ref｜>", "<｜polygon｜>[[1,2],[3,4]]<｜/polygon｜>",
+        "<｜point｜>(5, 6)<｜/point｜> twice <｜point｜>", "x<｜User｜>y<｜Assistant｜></think>z<｜end▁of▁sentence｜>",
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        "a<think>b</think>c<｜/ref｜>", "<<｜box｜>>", "<｜｜box｜>", "<｜box｜", "｜box｜>",
+        open(f"{ENC}/tests/test_output_1.txt").read(),
+    ]
 
 
 def text():
@@ -70,11 +97,15 @@ TOOLS = [
 ARG_VALUES = ["ls -la", "", "多语言", "line\nbreak", "quote\"s", "123", "true", "null", 0, -1, 7, 2.5, 1e-07, 1e16, 0.1,
               12345678901234567890, True, False, None, [1, "two", 3.0], {"nested": {"k": [None, True]}}, [], {},
               "</｜DSML｜ parameter>", "a < b > c"]
+if V1214:
+    ARG_VALUES += SPELLINGS + ["<｜box｜>[1,2,3,4]<｜/box｜>", ["<｜ref｜>", {"<｜point｜>": "<think>"}], enc.IMAGE_PLACEHOLDER,
+                               "<｜ref｜>a<｜/ref｜><｜deepseek_image｜>"]
 
 
 def rand_args():
     n = R.choice([0, 1, 1, 2, 3])
-    keys = R.sample(["command", "path", "timeout", "x", "query", "名字", "with space", "a\"b"], n)
+    keys = R.sample(["command", "path", "timeout", "x", "query", "名字", "with space", "a\"b"]
+                    + (["<｜box｜>", "k<｜/ref｜>", "<think>"] if V1214 else []), n)
     return {k: R.choice(ARG_VALUES) for k in keys}
 
 
@@ -256,6 +287,9 @@ def add_encode(name, messages, thinking_mode, context=None, drop_thinking=True, 
         case["images"] = media["images"]
     except Exception as e:  # the port must fail too
         case["error"] = f"{type(e).__name__}: {e}"
+    else:
+        if V1214:
+            case["ids"] = enc.tokenize_prompt(prompt, TOK)
     cases.append(case)
     return case
 
@@ -410,6 +444,118 @@ def targeted_1017():
         add_encode(f"tool_images_order_ctx_{mode}", res + [u], mode, context=[u, two])
 
 
+def targeted_1214():
+    """1214's tokenize_prompt: control-token spellings where they are text and where they are tokens."""
+    sysm = {"role": "system", "content": "sys"}
+    u = {"role": "user", "content": "q"}
+    img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    tool = {"type": "function", "function": {"name": "find", "description": "Finds <｜box｜> and <think> and ｜DSML｜",
+                                             "parameters": {"type": "object", "properties": {"<｜ref｜>": {"type": "string"}}}}}
+    for mode in ["chat", "thinking"]:
+        for i, t in enumerate(SPELLINGS):
+            add_encode(f"spell_user_{i}_{mode}", [sysm, {"role": "user", "content": f"a{t}b {t}"}], mode)
+            add_encode(f"spell_system_{i}_{mode}", [{"role": "system", "content": t}, u], mode)
+            add_encode(f"spell_mid_system_{i}_{mode}", [u, {"role": "assistant", "content": "a"}, {"role": "system", "content": t}], mode)
+            add_encode(f"spell_reminder_{i}_{mode}", [u, {"role": "latest_reminder", "content": t}], mode)
+            add_encode(f"spell_assistant_{i}_{mode}", [u, {"role": "assistant", "content": f"x{t}y", "reasoning_content": f"r{t}"}, u], mode,
+                       drop_thinking=False)
+            add_encode(f"spell_prefill_{i}_{mode}", [u, {"role": "assistant", "content": t, "wo_eos": True}], mode)
+            add_encode(f"spell_tool_result_{i}_{mode}", [u, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "a", "content": t},
+                {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": t}]}], mode)
+            add_encode(f"spell_args_{i}_{mode}", [u, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": {t: t, "k": [t, 1]}}},
+                {"id": "b", "type": "function", "function": {"name": "g", "arguments": json.dumps({"v": t + t})}}]}, u], mode)
+            add_encode(f"spell_task_{i}_{mode}", [sysm, dict(u, content=t, task="query")], mode)
+        add_encode(f"tool_schema_spellings_{mode}", [dict(sysm, tools=[tool]), u], mode)
+        add_encode(f"image_and_grounding_{mode}", [{"role": "user", "content": [{"type": "text", "text": "<｜box｜>"}, img, {"type": "text", "text": "<｜ref｜>"}]},
+                                                   {"role": "assistant", "content": "<｜ref｜>x<｜/ref｜><｜box｜>[1,2,3,4]<｜/box｜>"}, u], mode)
+        add_encode(f"image_in_system_{mode}", [{"role": "system", "content": [{"type": "text", "text": "s<｜box｜>"}, img]}, u], mode)
+        add_encode(f"image_in_assistant_{mode}", [u, {"role": "assistant", "content": [{"type": "text", "text": "<｜box｜>"}, img, {"type": "text", "text": "<｜ref｜>"}]}, u], mode)
+        add_encode(f"image_in_reminder_{mode}", [u, {"role": "latest_reminder", "content": [img, {"type": "text", "text": "<｜point｜>"}]}], mode)
+        add_encode(f"image_two_in_tool_{mode}", [u, {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": [img, {"type": "text", "text": "<｜box｜>"}, img]}], mode)
+        add_encode(f"assistant_dict_content_{mode}", [u, {"role": "assistant", "content": {"a": 1}}], mode)
+        add_encode(f"assistant_int_reasoning_{mode}", [u, {"role": "assistant", "content": "c", "reasoning_content": 3}], mode)
+        add_encode(f"assistant_list_reasoning_{mode}", [u, {"role": "assistant", "content": "c", "reasoning_content": ["x"]}], mode)
+        for golden_i in range(1, 6):
+            prev = open(f"{ENC}/tests/test_output_{golden_i}.txt").read()
+            add_encode(f"previous_prompt_{golden_i}_{mode}", [sysm, {"role": "user", "content": "What does this prompt say?\n" + prev}], mode)
+            add_encode(f"previous_prompt_as_tool_{golden_i}_{mode}", [u, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "cat", "arguments": {"path": "p.txt"}}}]},
+                {"role": "tool", "tool_call_id": "a", "content": prev}], mode)
+        # parallel tool calls whose arguments hold grounding markers
+        calls = [{"id": f"c{k}", "type": "function", "function": {"name": n, "arguments": {"where": f"<｜box｜>[{k},{k}]<｜/box｜>", "n": k}}}
+                 for k, n in enumerate(["look", "look", "point"])]
+        add_encode(f"parallel_calls_grounding_{mode}", [sysm, u, {"role": "assistant", "reasoning_content": "<｜point｜>", "content": "", "tool_calls": calls}]
+                   + [{"role": "tool", "tool_call_id": f"c{k}", "content": f"<｜box｜>{k}"} for k in (2, 0, 1)], mode)
+
+
+SYSTEMS = ["You are a careful assistant who answers briefly and well, and points at things with <｜box｜> markers.",
+           "System prompt for a coding agent. Tools are below. Never write <think> in answers. " * 3]
+
+
+def model_reply(thinking, calls):
+    """An assistant turn as the model writes it: texts that hold control-token spellings."""
+    m = {"role": "assistant", "content": R.choice(TEXTS + ["<｜ref｜>it<｜/ref｜><｜box｜>[1,2,3,4]<｜/box｜>"] * 3)}
+    if thinking:
+        m["reasoning_content"] = R.choice(TEXTS)
+    if calls:
+        m["tool_calls"] = calls
+    return m
+
+
+def session_case(i):
+    """A conversation turn by turn: each turn's prompt and ids, and the ids the model wrote after it.
+    A conversation that encoding.py refuses (a tool's arguments it cannot render) is left out."""
+    try:
+        cases.append({"kind": "session", "name": f"session_{i}", "steps": session_steps()})
+    except Exception:
+        pass
+
+
+def session_steps():
+    mode = R.choice(["chat", "thinking"])
+    thinking = mode == "thinking"
+    drop = R.random() < 0.8
+    eff = R.choice([None, "low", "high", "max", 60])
+    tools = R.sample(TOOLS, R.randint(1, 3)) if R.random() < 0.4 else None
+    msgs = [{"role": "system", "content": R.choice(SYSTEMS)}]
+    if tools:
+        msgs[0]["tools"] = tools
+    steps, ncall = [], 0
+
+    def step(messages, reply):
+        prompt = enc.encode_messages(copy.deepcopy(messages), thinking_mode=mode, drop_thinking=drop, reasoning_effort=eff)
+        st = {"messages": copy.deepcopy(messages), "thinking_mode": mode, "drop_thinking": drop, "reasoning_effort": eff,
+              "prompt": prompt, "ids": enc.tokenize_prompt(prompt, TOK), "gen_ids": []}
+        if reply is not None:
+            gen = enc.render_message(1, enc.merge_tool_messages([{"role": "user", "content": "x"}, reply]), thinking_mode=mode, drop_thinking=False)
+            st["gen_ids"] = enc.tokenize_prompt(gen, TOK)
+        steps.append(st)
+
+    for t in range(R.randint(2, 4)):
+        msgs.append({"role": "user", "content": R.choice(TEXTS)})
+        k = R.choice([0, 0, 1, 2]) if tools else 0
+        calls = [dict(tool_call(ncall + j), function={"name": "bash", "arguments": rand_arguments()}) for j in range(k)]
+        ncall += k
+        reply = model_reply(thinking, calls)
+        step(msgs, reply)
+        msgs.append(reply)
+        if calls:
+            msgs += [{"role": "tool", "tool_call_id": c.get("id") or c["function"].get("id", ""), "content": R.choice(TEXTS)} for c in calls]
+            reply = model_reply(thinking, [])
+            step(msgs, reply)
+            msgs.append(reply)
+    # another conversation whose user typed this one's prompt text: the same text, other ids
+    last = steps[-1]["prompt"]
+    cut = last.index(enc.USER_SP_TOKEN) + len(enc.USER_SP_TOKEN)
+    step([msgs[0], {"role": "user", "content": last[cut:]}], None)
+    return steps
+
+
 def random_cases(n):
     for i in range(n):
         msgs, thinking = conversation()
@@ -481,8 +627,13 @@ if __name__ == "__main__":
     targeted()
     if V1017:
         targeted_1017()
+    if V1214:
+        targeted_1214()
     random_cases(int(os.environ.get("N_ENCODE", "6000")))
     parse_cases(int(os.environ.get("N_PARSE", "4000")))
+    if V1214:
+        for i in range(int(os.environ.get("N_SESSION", "400"))):
+            session_case(i)
     path = os.path.join(OUT, "enc_cases.jsonl")
     with open(path, "w") as fh:
         for c in cases:
@@ -491,4 +642,5 @@ if __name__ == "__main__":
     enc_err = sum(c["kind"] == "encode" and "error" in c for c in cases)
     par_n = sum(c["kind"] == "parse" for c in cases)
     par_err = sum(c["kind"] == "parse" and "error" in c for c in cases)
-    print(f"{enc_n} encode cases ({enc_err} raise), {par_n} parse cases ({par_err} raise) -> {path}")
+    ses_n = sum(c["kind"] == "session" for c in cases)
+    print(f"{enc_n} encode cases ({enc_err} raise), {par_n} parse cases ({par_err} raise), {ses_n} sessions -> {path}")

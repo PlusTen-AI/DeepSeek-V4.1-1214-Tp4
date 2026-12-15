@@ -15,9 +15,11 @@ fn usage() -> ! {
       --model-name NAME         deepseek-v4.1-flash-uncensored
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
-      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
-                                or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default),
+                                1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
+                                kept across a turn's tool calls) or 1214 (DeepSeek-V4.1-Flash-1214's:
+                                1017's text, tokenised by its tokenize_prompt, so control-token
+                                spellings in user text, tool results and schemas are plain text)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -57,7 +59,8 @@ fn usage() -> ! {
       --prefill-tps N           simulated prefill tokens/s: 20000
       --max-context N           1048576
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
-  dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
+  dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py);
+                                                      1214's cases also carry tokenize_prompt's ids, and sessions
   dsfront tokenize <file>                             print ids of a file's text
   dsfront tokbench <file>                             tokenisation throughput
   every command that tokenises takes --tokenizer PATH ({DEFAULT_TOKENIZER})"
@@ -147,6 +150,13 @@ fn serve(args: &[String]) {
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
     let table_age_s = (parse_opt(args, "--table-days", 7f64) * 86400.0) as u64;
     let tok = std::sync::Arc::new(load_tokenizer(args));
+    if cfg.encoding.uses_spans() {
+        let missing: Vec<&str> = dsfront::encoding::control_tokens().into_iter().filter(|t| tok.added_id(t).is_none()).collect();
+        if !missing.is_empty() {
+            eprintln!("--encoding 1214: the tokenizer has no added token for {missing:?}");
+            std::process::exit(1);
+        }
+    }
     let socket = opt(args, "--engine-socket").unwrap_or_else(|| dsfront::protocol::DEFAULT_SOCKET.into());
     runtime().block_on(async move {
         let engine = dsfront::engine::EngineClient::start(socket.into());
@@ -397,7 +407,7 @@ fn tokcheck(args: &[String]) {
 
 /// Compare encoding.rs with encoding.py's output (tools/gen_encoding_cases.py).
 fn enccheck(args: &[String]) {
-    use dsfront::encoding::{encode_messages, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
+    use dsfront::encoding::{encode_messages_prompt, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
     use serde_json::Value;
     let path = args.get(2).unwrap_or_else(|| usage());
     let f = std::fs::File::open(path).unwrap_or_else(|e| {
@@ -405,7 +415,14 @@ fn enccheck(args: &[String]) {
         std::process::exit(1)
     });
     let enc = encoding_opt(args);
+    // 1214: the ids too (tokenize_prompt's), and sessions continued as the server continues them
+    let tok = enc.uses_spans().then(|| load_tokenizer(args));
+    let ids_of = |v: &Value| -> Vec<u32> { v.as_array().map_or(Vec::new(), |a| a.iter().map(|x| x.as_u64().unwrap() as u32).collect()) };
+    let first_diff = |a: &[u32], b: &[u32]| a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
     let (mut n_enc, mut n_parse, mut n_stream, mut bad) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n_ids, mut n_sessions, mut n_steps, mut n_reused) = (0usize, 0usize, 0usize, 0usize);
+    // every prompt end to end, for the multi-threaded tokenisation (one long text, many spans)
+    let mut joined = dsfront::encoding::Prompt::default();
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut report = |name: &str, what: String| {
         bad += 1;
@@ -418,7 +435,8 @@ fn enccheck(args: &[String]) {
         let line = line.unwrap();
         let c: Value = serde_json::from_str(&line).expect("bad json line");
         let name = c["name"].as_str().unwrap_or("?").to_string();
-        let mode = ThinkingMode::parse(c["thinking_mode"].as_str().unwrap()).unwrap();
+        // a session case has a mode per turn
+        let mode = ThinkingMode::parse(c["thinking_mode"].as_str().unwrap_or("chat")).unwrap();
         match c["kind"].as_str() {
             Some("encode") => {
                 n_enc += 1;
@@ -430,10 +448,25 @@ fn enccheck(args: &[String]) {
                 o.add_default_bos_token = c["add_bos"].as_bool().unwrap();
                 o.reasoning_effort = c.get("reasoning_effort");
                 o.encoding = enc;
-                let got = encode_messages(&msgs, &o);
+                let got = encode_messages_prompt(&msgs, &o);
                 match (got, c.get("prompt")) {
-                    (Ok((p, imgs)), Some(Value::String(want))) => {
-                        if &p != want {
+                    (Ok((pr, imgs)), Some(Value::String(want))) => {
+                        let p = &pr.text;
+                        if let (Some(tok), Some(want_ids)) = (&tok, c.get("ids")) {
+                            n_ids += 1;
+                            let want_ids = ids_of(want_ids);
+                            let got_ids = tok.encode_prompt(p, &pr.spans, 1);
+                            if got_ids != want_ids {
+                                let k = first_diff(&got_ids, &want_ids);
+                                report(&name, format!("ids differ at {k}: want {:?} got {:?}", &want_ids[k..(k + 6).min(want_ids.len())], &got_ids[k..(k + 6).min(got_ids.len())]));
+                            } else if tok.decode(&got_ids) != *p {
+                                report(&name, "ids do not spell the prompt".into());
+                            }
+                            let off = joined.text.len();
+                            joined.text.push_str(p);
+                            joined.spans.extend(pr.spans.iter().map(|&(a, e)| (a + off, e + off)));
+                        }
+                        if p != want {
                             let k = p.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(p.len().min(want.len()));
                             let at = |s: &str| s.chars().skip(k.saturating_sub(20)).take(60).collect::<String>();
                             report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(&p)));
@@ -443,7 +476,7 @@ fn enccheck(args: &[String]) {
                     }
                     (Err(e), Some(Value::String(_))) => report(&name, format!("port raised {e:?}, encoding.py did not")),
                     (Ok((p, _)), None) => {
-                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.chars().take(80).collect::<String>()))
+                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.text.chars().take(80).collect::<String>()))
                     }
                     _ => {}
                 }
@@ -510,8 +543,70 @@ fn enccheck(args: &[String]) {
                     }
                 }
             }
+            Some("session") => {
+                // a conversation turn by turn through one session table, as the server plans requests:
+                // each turn's ids must be encoding.py's (cold), the model's turns given as its ids
+                let Some(tok) = &tok else { continue };
+                n_sessions += 1;
+                let mut table = dsfront::session::SessionTable::new(64, 1 << 24);
+                for (i, st) in c["steps"].as_array().unwrap().iter().enumerate() {
+                    n_steps += 1;
+                    let msgs = st["messages"].as_array().cloned().unwrap_or_default();
+                    let mut o = EncodeOptions::new(ThinkingMode::parse(st["thinking_mode"].as_str().unwrap()).unwrap());
+                    o.drop_thinking = st["drop_thinking"].as_bool().unwrap();
+                    o.reasoning_effort = st.get("reasoning_effort");
+                    o.encoding = enc;
+                    let pr = match encode_messages_prompt(&msgs, &o) {
+                        Ok((pr, _)) => pr,
+                        Err(e) => {
+                            report(&name, format!("step {i}: port raised {e:?}"));
+                            break;
+                        }
+                    };
+                    if Some(pr.text.as_str()) != st["prompt"].as_str() {
+                        report(&name, format!("step {i}: prompt differs"));
+                        break;
+                    }
+                    let want = ids_of(&st["ids"]);
+                    let (plan, _) = table.plan(&pr.text, Some(&pr.spans), tok, 1);
+                    if plan.ids != want {
+                        let k = first_diff(&plan.ids, &want);
+                        report(&name, format!("step {i}: session ids differ from a cold run's at {k} (reused {})", plan.reused));
+                        break;
+                    }
+                    n_reused += plan.reused;
+                    let gen = ids_of(&st["gen_ids"]);
+                    table.finish(plan.session_id, &pr.text, &plan.ids, &gen, tok);
+                }
+            }
             _ => panic!("unknown case kind"),
         }
+    }
+    if let Some(tok) = &tok {
+        if !joined.text.is_empty() {
+            let t = Instant::now();
+            let one = tok.encode_prompt(&joined.text, &joined.spans, 1);
+            let t1 = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let many = tok.encode_prompt(&joined.text, &joined.spans, 16);
+            let t16 = t.elapsed().as_secs_f64();
+            if one != many {
+                report("joined", format!("16 threads differ from one at {} of {}", first_diff(&many, &one), one.len()));
+            }
+            // the text-only encodings' tokenisation of the same text, for its time
+            let t = Instant::now();
+            let _ = tok.encode_parallel(&joined.text, 16);
+            let tp = t.elapsed().as_secs_f64();
+            println!(
+                "ids: {n_ids} prompts match tokenize_prompt; all of them end to end ({} bytes, {} ids) tokenise alike on 1 and 16 threads ({:.0} and {:.0} ms; text-only encode_parallel {:.0} ms)",
+                joined.text.len(),
+                one.len(),
+                t1 * 1e3,
+                t16 * 1e3,
+                tp * 1e3
+            );
+        }
+        println!("sessions: {n_sessions} conversations, {n_steps} turns, {n_reused} ids taken from a session");
     }
     println!(
         "{n_enc} encode cases, {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
