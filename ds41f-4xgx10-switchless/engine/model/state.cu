@@ -519,8 +519,11 @@ void Model::Impl::state_unspill(int h) {
   if (bad)
     std::printf("state: session %d: ERROR: %zu of %zu blocks read back from the disk differ from what was spilled "
                 "(rank %d)\n", h, bad, back.size(), rank);
-  // a kept session is not continued from a state that is not the one it left: the next start is clean
-  if (bad && ss.kept) die("state: session %d, kept by an earlier run, came back different from the disk (rank %d)", h, rank);
+  // no session is continued from a state that is not the one it left: this rank alone would hold another state than
+  // the others (a kept one: the next start is clean)
+  if (bad)
+    die("state: session %d%s came back different from the disk (rank %d)", h, ss.kept ? ", kept by an earlier run," : "",
+        rank);
   ss.kept = false;
   disk_release(s, ss, sp);
   ss.disk = false;

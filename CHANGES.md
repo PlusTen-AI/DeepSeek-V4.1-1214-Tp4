@@ -38,6 +38,13 @@ and upstream's open pull requests:
   are bit for bit as before. Checked against the float64 definition: `model/tests/sample_exact_test` (host),
   `sample_exact_gpu_test` (one GPU).
 
+Bug fixes (2026-12-16), each one commit, outside its condition every output byte for byte as before; found in
+MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream's open pull requests:
+
+- engine: a session that comes back from the disk tier with a wrong checksum stops the engine, as a kept one did
+  (`state.cu`; before, a session of this run only logged an ERROR and went on, on that rank alone, from another state).
+  As in MiaAI-Lab's fork.
+
 ---
 
 # v2 (2026-11-19)
