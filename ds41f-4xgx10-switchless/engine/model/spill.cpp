@@ -193,7 +193,8 @@ void SpillFile::writer() {
     }
     io_all(true, fd_, stage_ + j.at, j.n, j.off, path_);
     if (!direct_) {
-      fdatasync(fd_);
+      while (fdatasync(fd_) != 0)  // a write the disk did not take (EIO, ENOSPC) is not read back later as if it had
+        if (errno != EINTR) die("spill: fdatasync %s: %s", path_.c_str(), std::strerror(errno));
       posix_fadvise(fd_, (off_t)j.off, (off_t)j.n, POSIX_FADV_DONTNEED);
     }
     if (j.last) {

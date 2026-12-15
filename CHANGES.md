@@ -44,6 +44,8 @@ MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream
 - engine: a session that comes back from the disk tier with a wrong checksum stops the engine, as a kept one did
   (`state.cu`; before, a session of this run only logged an ERROR and went on, on that rank alone, from another state).
   As in MiaAI-Lab's fork.
+- engine: the disk tier's buffered writes check `fdatasync` (`spill.cpp`; its error was ignored, as `pwrite`'s is
+  not). As in MiaAI-Lab's fork.
 
 ---
 
