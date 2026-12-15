@@ -72,6 +72,9 @@ impl Plan {
 
 pub struct SessionTable {
     sessions: HashMap<u64, Session>,
+    /// The bases of planned forks whose submits are not sent yet (`unpin_fork`), with their count:
+    /// not evicted meanwhile, so that the engine still holds the state the fork starts from.
+    fork_pins: HashMap<u64, usize>,
     next_id: u64,
     clock: u64,
     max_sessions: usize,
@@ -167,7 +170,7 @@ impl SessionTable {
     /// so that a table begun afresh never reuses an earlier one's ids, whose sessions the engine may
     /// still keep.
     pub fn new(max_sessions: usize, max_tokens: usize) -> Self {
-        SessionTable { sessions: HashMap::new(), next_id: (unix_now() << 20).max(1), clock: 0, max_sessions, max_tokens }
+        SessionTable { sessions: HashMap::new(), fork_pins: HashMap::new(), next_id: (unix_now() << 20).max(1), clock: 0, max_sessions, max_tokens }
     }
 
     /// The table for the next start: the sessions not in a request and used within `max_age_s`,
@@ -295,7 +298,7 @@ impl SessionTable {
     }
 
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine. `spans`: the
+    /// `finish` or `abandon`; a fork's base is pinned until `unpin_fork`. Returns the plan and the sessions to RELEASE on the engine. `spans`: the
     /// prompt's control tokens under 1214 (Tokenizer::encode_prompt), None for the text-only encodings.
     pub fn plan(&mut self, text: &str, spans: Option<&[(usize, usize)]>, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
@@ -374,6 +377,13 @@ impl SessionTable {
         s.busy = true;
         s.last_used = clock;
         s.t_used = unix_now();
+        if plan.base_session_id != 0 {
+            // the base was just used too (its state is what the fork starts from): not the least recently used
+            if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+                base.last_used = clock;
+            }
+            *self.fork_pins.entry(plan.base_session_id).or_insert(0) += 1;
+        }
         let released = self.evict(plan.session_id);
         (plan, released)
     }
@@ -415,13 +425,23 @@ impl SessionTable {
         }
     }
 
+    /// A planned fork's submit is sent (or dropped): its base may be evicted again.
+    pub fn unpin_fork(&mut self, base_session_id: u64) {
+        if let Some(n) = self.fork_pins.get_mut(&base_session_id) {
+            *n -= 1;
+            if *n == 0 {
+                self.fork_pins.remove(&base_session_id);
+            }
+        }
+    }
+
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {
         self.sessions.remove(&session_id);
     }
 
-    /// Drop least recently used idle sessions over the limits; returns their ids.
+    /// Drop least recently used idle sessions over the limits, but not a pinned fork base; returns their ids.
     fn evict(&mut self, keep: u64) -> Vec<u64> {
         let mut out = Vec::new();
         loop {
@@ -429,7 +449,12 @@ impl SessionTable {
             if self.sessions.len() <= self.max_sessions && total <= self.max_tokens {
                 return out;
             }
-            let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(&id, s)| id != keep && !s.busy && !self.fork_pins.contains_key(&id))
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(&id, _)| id);
             match victim {
                 Some(id) => {
                     self.sessions.remove(&id);
@@ -497,6 +522,38 @@ mod tests {
         add("<｜end▁of▁sentence｜>", true, &mut text);
         let ids = tok.encode_prompt(&text, &spans, 1);
         (text, ids)
+    }
+
+    /// A fork's base is not evicted by its own plan, nor by another plan before the fork's submit is sent
+    /// (`unpin_fork`): the engine would let go of the state the fork starts from.
+    #[test]
+    fn evict_keeps_a_fork_base() {
+        let Some(tok) = tokenizer() else { return };
+        let mut t = SessionTable::new(2, 1 << 20);
+        let sys = "<｜begin▁of▁sentence｜>You are a careful assistant who answers briefly and well, in plain words.<｜User｜>";
+        let a_text = format!("{sys}first question, about the weather today<｜Assistant｜></think>");
+        let (a, _) = t.plan(&a_text, None, &tok, 1);
+        t.finish(a.session_id, &a_text, &a.ids, &[], &tok);
+        let b_text = "<｜begin▁of▁sentence｜>Something else entirely, which shares only the first token.<｜User｜>hi<｜Assistant｜></think>";
+        let (b, _) = t.plan(b_text, None, &tok, 1);
+        t.finish(b.session_id, b_text, &b.ids, &[], &tok);
+        // a fork of a (the least recently used) at the limit: b goes, not a
+        let c_text = format!("{sys}another question, about something else<｜Assistant｜></think>");
+        let (c, released) = t.plan(&c_text, None, &tok, 1);
+        assert_eq!(c.base_session_id, a.session_id, "a fork of a");
+        assert_eq!(released, vec![b.session_id]);
+        // another plan before c's submit: a stays (over the limit meanwhile)
+        let d_text = "<｜begin▁of▁sentence｜>A third conversation, new as well, with nothing in common at all.<｜User｜>x<｜Assistant｜></think>";
+        let (d, released) = t.plan(d_text, None, &tok, 1);
+        assert!(released.is_empty(), "{released:?}");
+        assert!(t.sessions.contains_key(&a.session_id));
+        // c's submit sent, d done: a may go
+        t.unpin_fork(a.session_id);
+        t.finish(d.session_id, d_text, &d.ids, &[], &tok);
+        let e_text = "<｜begin▁of▁sentence｜>A fourth one, again unlike the others in every single way.<｜User｜>y<｜Assistant｜></think>";
+        let (_, released) = t.plan(e_text, None, &tok, 1);
+        assert!(released.contains(&a.session_id), "{released:?}");
+        assert!(t.fork_pins.is_empty());
     }
 
     /// 1214: a conversation continued from its session gets a cold run's ids, though its texts hold the

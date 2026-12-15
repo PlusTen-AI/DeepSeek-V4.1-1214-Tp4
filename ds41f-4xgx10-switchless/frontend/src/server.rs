@@ -843,7 +843,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             let (plan, released) = t.plan(&text, spans.as_deref(), &app2.tok, app2.cfg.tokenize_threads);
             drop(t);
             // made here, in the task: a request dropped while it awaits this drops it with the task's output
-            let guard = PlanGuard { app: app2.clone(), session_id: plan.session_id, released, armed: true };
+            let guard = PlanGuard { app: app2.clone(), session_id: plan.session_id, base_session_id: plan.base_session_id, released, armed: true };
             (plan, guard, pred)
         })
         .await
@@ -922,17 +922,24 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
 
 /// A text request's plan until its submit is sent (`disarm`): a request dropped before then (its client
 /// gone while the plan was awaited) gives its session back (SessionTable::unplan), which otherwise stayed
-/// busy for good, and the sessions the plan let go still go to the engine.
+/// busy for good, and the sessions the plan let go still go to the engine. Either way a fork's base is
+/// unpinned (SessionTable::unpin_fork).
 struct PlanGuard {
     app: Arc<App>,
     session_id: u64,
+    base_session_id: u64,
     released: Vec<u64>,
     armed: bool,
 }
 
 impl PlanGuard {
     fn disarm(&mut self) {
-        self.armed = false;
+        if self.armed {
+            self.armed = false;
+            if self.base_session_id != 0 {
+                self.app.sessions.lock().unwrap().unpin_fork(self.base_session_id);
+            }
+        }
     }
 }
 
@@ -942,7 +949,9 @@ impl Drop for PlanGuard {
             self.app.engine.release(s);
         }
         if self.armed {
-            self.app.sessions.lock().unwrap().unplan(self.session_id);
+            let mut t = self.app.sessions.lock().unwrap();
+            t.unplan(self.session_id);
+            t.unpin_fork(self.base_session_id);
         }
     }
 }
