@@ -53,7 +53,12 @@ __device__ __forceinline__ uint64_t mix64(uint64_t x) {
   x ^= x >> 32;
   return x;
 }
-__device__ __forceinline__ float unit(uint64_t h) { return ((float)(h >> 40) + 0.5f) * (1.0f / 16777216.0f); }
+// in (0, 1): the top bin (h >> 40 = 2^24 - 1) rounds to 1.0f (a tie, to even), where -log(-log u) is +inf; it alone
+// is held just below 1, every other bin is as before (dspark/dspark.cu nz_gumbel: the same)
+__device__ __forceinline__ float unit(uint64_t h) {
+  const float u = ((float)(h >> 40) + 0.5f) * (1.0f / 16777216.0f);
+  return u < 1.0f ? u : 0x1.fffffep-1f;
+}
 
 __device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
 
