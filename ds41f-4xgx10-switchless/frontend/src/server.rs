@@ -331,12 +331,11 @@ fn num_i64(v: &Value) -> Option<i64> {
 /// server's default effort (--effort, 75). These hints guide reasoning; they do not impose a
 /// reasoning-token limit.
 ///
-/// A name this server already took keeps the value it had, so a client that sends it gets the same
-/// prompt as before: low 50, high and xhigh 75, max 100 (the publisher's tiers), and medium the
-/// default effort. `none`, `minimal` and `ultra` are the new names.
+/// Hermes effort names on six tiers, as on the pair's DeepSeek (TFB): minimal 25, low 50, medium 62,
+/// high 75, xhigh 88, max 100. `none` is chat mode; `ultra` keeps upstream's 95. (local)
 const EFFORT_LEVELS: &[(&str, Option<i64>)] = &[
-    ("none", Some(0)), ("minimal", Some(1)), ("low", Some(50)), ("medium", None),
-    ("high", Some(75)), ("xhigh", Some(75)), ("ultra", Some(95)), ("max", Some(100)),
+    ("none", Some(0)), ("minimal", Some(25)), ("low", Some(50)), ("medium", Some(62)),
+    ("high", Some(75)), ("xhigh", Some(88)), ("ultra", Some(95)), ("max", Some(100)),
 ];
 
 fn invalid_effort(v: &Value) -> String {
@@ -1245,9 +1244,9 @@ pub(crate) mod tests {
     fn efforts_keep_their_earlier_values() {
         for (v, want) in [
             (json!("low"), 50),
-            (json!("medium"), 75),
+            (json!("medium"), 62),
             (json!("high"), 75),
-            (json!("xhigh"), 75),
+            (json!("xhigh"), 88),
             (json!("max"), 100),
             (json!("HIGH"), 75),
             (json!(" Max "), 100),
@@ -1263,17 +1262,17 @@ pub(crate) mod tests {
         ] {
             assert_eq!(effort_budget(Some(&v), 75).unwrap(), want, "{v}");
         }
-        // medium is the server's default effort (--effort), as before
-        assert_eq!(effort_budget(Some(&json!("medium")), 60).unwrap(), 60);
+        // medium is its own tier (62); no effort is still the server's default effort (--effort)
+        assert_eq!(effort_budget(Some(&json!("medium")), 60).unwrap(), 62);
         assert_eq!(effort_budget(None, 60).unwrap(), 60);
         // the new names
         assert_eq!(effort_budget(Some(&json!("none")), 75).unwrap(), 0);
-        assert_eq!(effort_budget(Some(&json!("minimal")), 75).unwrap(), 1);
+        assert_eq!(effort_budget(Some(&json!("minimal")), 75).unwrap(), 25);
         assert_eq!(effort_budget(Some(&json!("ultra")), 75).unwrap(), 95);
         // through a request, at the top level and through the aliases, in the prompt the model sees
         for encoding in [Encoding::V41, Encoding::V41_1017] {
             let cfg = ServerConfig { encoding, ..cfg() };
-            for (v, want) in [(json!("low"), 50), (json!("medium"), 75), (json!("xhigh"), 75), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30)] {
+            for (v, want) in [(json!("low"), 50), (json!("medium"), 62), (json!("xhigh"), 88), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30)] {
                 for field in ["top", "template", "reasoning"] {
                     let mut r = request();
                     match field {
@@ -1422,12 +1421,16 @@ pub(crate) mod tests {
 
     /// main's rule before this branch (f211791), copied as it was: whether a request thinks and the
     /// effort written into its prompt. It never refused a value, and it did not read `thinking`.
+    /// (local: with our six effort tiers, as our build answered before)
     fn main_rule(cfg: &ServerConfig, req: &Value) -> (bool, i64) {
         fn effort_budget(v: Option<&Value>, default: i64) -> i64 {
             match v {
                 Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "minimal" => 25,
                     "low" => 50,
-                    "high" | "xhigh" => 75,
+                    "medium" => 62,
+                    "high" => 75,
+                    "xhigh" => 88,
                     "max" => 100,
                     t => t.parse::<f64>().ok().map_or(default, |f| effort_budget(Some(&json!(f)), default)),
                 },
@@ -1606,10 +1609,10 @@ pub(crate) mod tests {
                 }
             }
         }
-        for (name, now) in [("minimal", 1), ("ultra", 95)] {
+        for (name, now, before) in [("minimal", 25, 25), ("ultra", 95, 75)] {
             let mut r = request();
             r["reasoning_effort"] = json!(name);
-            assert_eq!(main_rule(&cfg, &r), (true, 75));
+            assert_eq!(main_rule(&cfg, &r), (true, before));
             let p = prepare(&cfg, &r).unwrap();
             assert!(p.mode == ThinkingMode::Thinking && p.prompt.contains(&format!("Reasoning Effort: {now} ")), "{name}");
         }
