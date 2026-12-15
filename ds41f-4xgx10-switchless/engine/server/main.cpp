@@ -512,8 +512,9 @@ Args parse(int argc, char** argv) {
 }
 
 // What a kept session's state depends on besides the store's layout (state.cu checks that): this
-// binary's bytes, the weights' and the Engram files' paths, sizes and times, and the options that change
-// what a request computes. A start whose id differs from the stop's starts clean (a new build does).
+// binary's bytes, the weights' and the Engram files' paths, sizes and times, and the options and
+// environment settings that change what a request computes. A start whose id differs from the stop's
+// starts clean (a new build does).
 uint64_t run_id(const Args& a) {
   uint64_t h = keepfile::fnv("dsgb10 kept sessions", 20);
   const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
@@ -533,7 +534,20 @@ uint64_t run_id(const Args& a) {
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
-  return keepfile::fnv(o, sizeof o, h);
+  h = keepfile::fnv(o, sizeof o, h);
+  // the variables that change the arithmetic or the expert routing of steps (docs/copy.md, docs/wide64.md), the
+  // reductions' layout, or which path computed a kept prefix: each one's name, whether it is set, and its value
+  for (const char* k : {"DSGB10_OEA", "DSGB10_OEA_SOLO", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
+                        "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_GQ", "DSGB10_R16_EXACT", "DSGB10_TF_SOLO",
+                        "DSGB10_TF_SESSROWS", "DSGB10_WIDE", "DSGB10_COPY", "DSGB10_FUSED16", "DSGB10_PF_RSB",
+                        "DSGB10_PF_TUNE", "DSGB10_RING_DIRECT", "DSGB10_RING_RSBAL", "DSGB10_REUSE_EXACT"}) {
+    const char* v = std::getenv(k);
+    const char set = v != nullptr;
+    h = keepfile::fnv(k, std::strlen(k), h);
+    h = keepfile::fnv(&set, 1, h);
+    if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  }
+  return h;
 }
 
 // /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes

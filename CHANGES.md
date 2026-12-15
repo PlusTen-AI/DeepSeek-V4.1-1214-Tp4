@@ -53,6 +53,9 @@ MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream
   sessions the plan let go never reached the engine. After MiaAI-Lab's fork's PlanGuard.
 - frontend: the repetition-loop guard checks after every token, not once per engine frame (`server.rs`; where a loop
   stopped hung on how a step's tokens were grouped). As in MiaAI-Lab's fork.
+- engine: the kept sessions' run id also hashes the environment settings that change what a step computes (`main.cpp`
+  `run_id`: exactness, expert re-routing, wide and copy steps, the reductions' layout, `DSGB10_REUSE_EXACT`); a start
+  with any of them changed reused states computed under the old ones. After MiaAI-Lab's fork.
 
 ---
 

@@ -190,7 +190,7 @@ uint64_t Model::Impl::state_kept_check(const std::string& base, uint64_t run_id,
   const bool sp = spec != nullptr;
   const double age = (double)std::time(nullptr) - (double)hd.written;
   if (std::memcmp(hd.magic, kKeptMagic, sizeof kKeptMagic) != 0) return bad("not a kept index");
-  if (hd.run_id != run_id) return bad("of another engine binary, weights or options");
+  if (hd.run_id != run_id) return bad("of another engine binary, weights, options or environment settings");
   if (hd.rank != rank) return bad("of another rank");
   if (age > max_age_s || age < -600) return bad("written " + std::to_string((long long)age) + " s ago");
   if (hd.page_bytes != kPageBytes || hd.snap_bytes != snap_bytes(sp) || hd.end_bytes != end_bytes(sp))
