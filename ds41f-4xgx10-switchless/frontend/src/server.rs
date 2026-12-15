@@ -712,10 +712,9 @@ impl Gen {
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
-                        }
-                    }
-                    if self.stopped.is_none() {
-                        if let Some(g) = &self.app.cfg.loop_guard {
+                        } else if let Some(g) = &self.app.cfg.loop_guard {
+                            // after every token, so that where a loop stops does not hang on how the engine's
+                            // steps grouped the tokens
                             let out_ids = &self.ids[..self.kept];
                             let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
                             let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
@@ -1347,6 +1346,83 @@ pub(crate) mod tests {
             let (c, _) = t.plan(&text, None, &app.tok, 1);
             assert_eq!((c.session_id, c.base_session_id), (a.session_id, 0));
             drop(t);
+            let _ = std::fs::remove_file(&sock);
+        });
+    }
+
+    /// The loop guard stops at the same token however the engine's frames group the tokens (a step's
+    /// tokens come in one frame): checked after every token, not once a frame. Needs the tokenizer
+    /// ($DSFRONT_TOKENIZER; passes without one) and runs the mock engine (for the gate's pass).
+    #[test]
+    fn loop_guard_stops_at_the_same_token_for_any_framing() {
+        let path = std::env::var("DSFRONT_TOKENIZER").unwrap_or_else(|_| "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json".into());
+        let Ok(tok) = Tokenizer::from_file(&path) else { return };
+        let tok = Arc::new(tok);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let sock = std::env::temp_dir().join(format!("dsfront-loop-test-{}.sock", std::process::id()));
+            let mock = crate::mock::MockConfig { socket: sock.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 1e9, max_context: 1 << 20 };
+            std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(crate::mock::run(mock)));
+            let engine = EngineClient::start(sock.clone());
+            assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some(), "the mock engine");
+            let mut c = cfg();
+            c.loop_guard = Some(LoopGuard::default());
+            let app = App::new(c, tok.clone(), engine);
+            // a 40-token cycle five times: the guard (4 copies of an n-gram of 32..256) stops it at the same token
+            // wherever the frames' edges are
+            let ids: Vec<u32> = (1000..1040u32).cycle().take(200).collect();
+            let mut runs = Vec::new();
+            for frame in [1usize, 3, 7, 200] {
+                let (tx, rx) = mpsc::unbounded_channel();
+                for ch in ids.chunks(frame) {
+                    tx.send(EngineEvent::Tokens(crate::protocol::Tokens { req_id: 1, ids: ch.to_vec(), logprobs: None, top: None })).unwrap();
+                }
+                tx.send(EngineEvent::Done(crate::protocol::Done {
+                    req_id: 1,
+                    reason: DoneReason::Cancelled,
+                    prompt_tokens: 0,
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                    queue_us: 0,
+                    prefill_us: 0,
+                    decode_us: 0,
+                    error: String::new(),
+                }))
+                .unwrap();
+                let pass = app.gate.enter(&app.engine).await.ok().unwrap();
+                let mut g = Gen {
+                    app: app.clone(),
+                    _pass: pass,
+                    req_id: 1,
+                    session_id: 1,
+                    prompt_text: String::new(),
+                    prompt_ids: Vec::new(),
+                    rx,
+                    stop_ids: Vec::new(),
+                    stopper: StopMatcher::new(Vec::new()),
+                    parser: StreamParser::with_tools(ThinkingMode::Chat, false),
+                    dec: StreamDecoder::default(),
+                    ids: Vec::new(),
+                    kept: 0,
+                    gen_bytes: Vec::new(),
+                    gen_ends: Vec::new(),
+                    stopped: None,
+                    done: false,
+                    t0: Instant::now(),
+                    first_token: None,
+                };
+                let mut out = Vec::new();
+                let usage = loop {
+                    if let Some(r) = g.next(&mut out).await {
+                        break r.unwrap().1;
+                    }
+                };
+                let text: String = out.iter().map(|d| if let Delta::Content(t) = d { t.clone() } else { String::new() }).collect();
+                runs.push((frame, usage.completion, text));
+            }
+            assert!(runs[0].1 < ids.len(), "the guard stops the cycle: {}", runs[0].1);
+            for r in &runs[1..] {
+                assert_eq!((r.1, &r.2), (runs[0].1, &runs[0].2), "frames of {} tokens", r.0);
+            }
             let _ = std::fs::remove_file(&sock);
         });
     }

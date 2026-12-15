@@ -51,6 +51,8 @@ MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream
 - frontend: a request dropped while its plan is awaited (its client gone) gives its session back (`server.rs`
   `PlanGuard`, `session.rs` `unplan`): the session stayed busy for good, never continued in place nor evicted, and the
   sessions the plan let go never reached the engine. After MiaAI-Lab's fork's PlanGuard.
+- frontend: the repetition-loop guard checks after every token, not once per engine frame (`server.rs`; where a loop
+  stopped hung on how a step's tokens were grouped). As in MiaAI-Lab's fork.
 
 ---
 
