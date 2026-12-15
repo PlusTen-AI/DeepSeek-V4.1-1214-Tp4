@@ -403,6 +403,18 @@ impl SessionTable {
         s.busy = false;
     }
 
+    /// A plan whose request never reached the engine (dropped before its submit): a session continued in
+    /// place is idle again, as it was; a new one, which holds nothing yet, goes.
+    pub fn unplan(&mut self, session_id: u64) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            if s.ids.is_empty() {
+                self.sessions.remove(&session_id);
+            } else {
+                s.busy = false;
+            }
+        }
+    }
+
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {

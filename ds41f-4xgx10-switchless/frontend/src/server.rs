@@ -822,7 +822,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     if !p.images.is_empty() {
         return start_images(app, p, pass, info).await;
     }
-    let (plan, released, prediction) = {
+    let (plan, mut guard, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let spans = p.spans.clone();
@@ -842,16 +842,20 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
             let (plan, released) = t.plan(&text, spans.as_deref(), &app2.tok, app2.cfg.tokenize_threads);
-            (plan, released, pred)
+            drop(t);
+            // made here, in the task: a request dropped while it awaits this drops it with the task's output
+            let guard = PlanGuard { app: app2.clone(), session_id: plan.session_id, released, armed: true };
+            (plan, guard, pred)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
-    for s in released {
+    for s in std::mem::take(&mut guard.released) {
         app.engine.release(s);
     }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
+        guard.disarm();
         app.sessions.lock().unwrap().abandon(plan.session_id);
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -883,7 +887,9 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         images: None,
         prediction,
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let sent = app.engine.submit(submit);
+    guard.disarm();
+    let (req_id, rx) = match sent {
         Ok(x) => x,
         Err(e) => {
             app.sessions.lock().unwrap().abandon(plan.session_id);
@@ -913,6 +919,33 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         t0: Instant::now(),
         first_token: None,
     })
+}
+
+/// A text request's plan until its submit is sent (`disarm`): a request dropped before then (its client
+/// gone while the plan was awaited) gives its session back (SessionTable::unplan), which otherwise stayed
+/// busy for good, and the sessions the plan let go still go to the engine.
+struct PlanGuard {
+    app: Arc<App>,
+    session_id: u64,
+    released: Vec<u64>,
+    armed: bool,
+}
+
+impl PlanGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        for s in std::mem::take(&mut self.released) {
+            self.app.engine.release(s);
+        }
+        if self.armed {
+            self.app.sessions.lock().unwrap().unplan(self.session_id);
+        }
+    }
 }
 
 /// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
@@ -1276,6 +1309,46 @@ pub(crate) mod tests {
             assert_eq!(prompt(enc, null_top), want);
         }
         assert_eq!(prompt(Encoding::V41, inner), prompt(Encoding::V41, bare));
+    }
+
+    /// A request dropped while its plan is awaited (its client gone) leaves no busy session behind
+    /// (PlanGuard): a new session goes; a session continued in place is idle again (SessionTable::unplan),
+    /// so the next request continues it in place. Needs the checkpoint's tokenizer ($DSFRONT_TOKENIZER;
+    /// passes without one) and runs the mock engine.
+    #[test]
+    fn dropped_plan_gives_its_session_back() {
+        let path = std::env::var("DSFRONT_TOKENIZER").unwrap_or_else(|_| "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json".into());
+        let Ok(tok) = Tokenizer::from_file(&path) else { return };
+        let tok = Arc::new(tok);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let sock = std::env::temp_dir().join(format!("dsfront-plan-test-{}.sock", std::process::id()));
+            let mock = crate::mock::MockConfig { socket: sock.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 1e9, max_context: 1 << 20 };
+            std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(crate::mock::run(mock)));
+            let engine = EngineClient::start(sock.clone());
+            assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some(), "the mock engine");
+            let app = App::new(cfg(), tok.clone(), engine);
+            // dropped at its first await, the plan's (spawn_blocking): the task still plans, then drops its output
+            let p = prepare(&cfg(), &json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap();
+            let pass = app.gate.enter(&app.engine).await.ok().unwrap();
+            assert!(tokio::time::timeout(Duration::ZERO, start(&app, &p, pass)).await.is_err());
+            let t0 = Instant::now();
+            while app.sessions.lock().unwrap().len() != 0 {
+                assert!(t0.elapsed() < Duration::from_secs(10), "the dropped request's session stays");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // in place, given back: the next plan continues it in place, not as a fork of a busy one
+            let mut t = app.sessions.lock().unwrap();
+            let text = format!("<｜begin▁of▁sentence｜>{}", "A system prompt long enough to be shared. ".repeat(4));
+            let (a, _) = t.plan(&text, None, &app.tok, 1);
+            t.finish(a.session_id, &text, &a.ids, &[], &app.tok);
+            let (b, _) = t.plan(&text, None, &app.tok, 1);
+            assert_eq!((b.session_id, b.base_session_id), (a.session_id, 0));
+            t.unplan(b.session_id);
+            let (c, _) = t.plan(&text, None, &app.tok, 1);
+            assert_eq!((c.session_id, c.base_session_id), (a.session_id, 0));
+            drop(t);
+            let _ = std::fs::remove_file(&sock);
+        });
     }
 
     /// What this server answered before the validation, for every input it took: the same budget now.
