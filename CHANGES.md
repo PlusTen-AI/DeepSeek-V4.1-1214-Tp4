@@ -46,6 +46,8 @@ MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream
   As in MiaAI-Lab's fork.
 - engine: the disk tier's buffered writes check `fdatasync` (`spill.cpp`; its error was ignored, as `pwrite`'s is
   not). As in MiaAI-Lab's fork.
+- engine: rank 0's `issue()` (a command's broadcast and its state operations) runs under the step watchdog
+  (`serve.cpp`, `cmd.h` `WatchdogGuard`; a peer that died mid-broadcast hung it unwatched). From MiaAI-Lab's fork (`b0fb9d8`).
 
 ---
 

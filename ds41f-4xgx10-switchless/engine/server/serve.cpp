@@ -637,6 +637,7 @@ class Server {
   // Every rank: c's state operations, then c (rank 0's part of c.op is the caller's). c carries the
   // sessions live in the slots, which the store keeps (pinned).
   void issue(Cmd& c) {
+    WatchdogGuard wg(wd_);  // the broadcast waits on every rank and the state operations on the disk: not unwatched
     for (size_t s = 0; s < slot_.size(); ++s) {
       const auto it = slot_[s] ? sess_.find(slot_[s]) : sess_.end();
       c.live[s] = it == sess_.end() ? 0 : it->second.h;

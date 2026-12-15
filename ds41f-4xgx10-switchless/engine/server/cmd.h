@@ -25,6 +25,17 @@ struct Watchdog {
   Watchdog(int timeout_s, comm::Ring& ring);
   ~Watchdog();
 };
+// Arms the watchdog for its scope unless it is armed already (then the outer scope disarms it).
+struct WatchdogGuard {
+  Watchdog& wd;
+  const bool armed;
+  explicit WatchdogGuard(Watchdog& w) : wd(w), armed(w.started.load() == 0) {
+    if (armed) wd.started = now_s();
+  }
+  ~WatchdogGuard() {
+    if (armed) wd.started = 0;
+  }
+};
 
 // A session's state operation (model.h state_*), applied by every rank in order.
 enum : int32_t {
