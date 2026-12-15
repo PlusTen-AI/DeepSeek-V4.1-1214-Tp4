@@ -418,8 +418,10 @@ fn tool_payload(t: &Value) -> Result<Value, String> {
         }
     }
     let mut tool = json!({"type": "function", "function": Value::Object(out)});
-    if let Some(ns) = t.get("namespace").filter(|v| !v.is_null()) {
-        tool["namespace"] = ns.clone(); // 1017's encoding qualifies the name with it; V4.1's ignores it
+    // 1017's encoding qualifies the name with it (the tool's, else its function's: encoding.py
+    // tools_from_openai_format); V4.1's ignores it
+    if let Some(ns) = t.get("namespace").filter(|v| !v.is_null()).or_else(|| f.get("namespace").filter(|v| !v.is_null())) {
+        tool["namespace"] = ns.clone();
     }
     Ok(tool)
 }
@@ -1247,6 +1249,33 @@ pub(crate) mod tests {
             let e = effort_budget(Some(&v), 75).expect_err(&v.to_string());
             assert!(e.contains(&format!("invalid reasoning_effort {v};")), "the message quotes what was sent: {e}");
         }
+    }
+
+    /// A namespace on the function (encoding.py takes `dict(tool["function"])`, then the tool's own
+    /// namespace over it) qualifies the name as one on the tool does; the tool's wins; V4.1 ignores both.
+    #[test]
+    fn tool_namespace_on_the_function() {
+        let prompt = |enc: Encoding, tool: Value| {
+            let mut c = cfg();
+            c.encoding = enc;
+            prepare(&c, &json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})).unwrap().prompt
+        };
+        let f = json!({"name": "get", "parameters": {"type": "object"}});
+        let mut nested = f.clone();
+        nested["namespace"] = json!("web");
+        let top = json!({"type": "function", "namespace": "web", "function": f.clone()});
+        let inner = json!({"type": "function", "function": nested.clone()});
+        let both = json!({"type": "function", "namespace": "web", "function": {"name": "get", "parameters": {"type": "object"}, "namespace": "other"}});
+        let bare = json!({"type": "function", "function": f});
+        for enc in [Encoding::V41_1017, Encoding::V41_1214] {
+            let want = prompt(enc, top.clone());
+            assert!(want.contains("web::get"), "{want}");
+            assert_eq!(prompt(enc, inner.clone()), want);
+            assert_eq!(prompt(enc, both.clone()), want);
+            let null_top = json!({"type": "function", "namespace": null, "function": nested.clone()});
+            assert_eq!(prompt(enc, null_top), want);
+        }
+        assert_eq!(prompt(Encoding::V41, inner), prompt(Encoding::V41, bare));
     }
 
     /// What this server answered before the validation, for every input it took: the same budget now.

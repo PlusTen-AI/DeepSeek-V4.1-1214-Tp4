@@ -21,12 +21,15 @@ until upstream supports the checkpoint:
 - The front-end's effort names on six tiers (minimal 25, low 50, medium 62, high 75, xhigh 88, max 100).
 - Weights: the same tools and steps as 1017 (dsw_convert, dsw_verify, engram_pack, dsw_load); no engine change.
 
-Bug fixes (2026-12-16), each one commit, outside its condition every output byte for byte as before; found in
-MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream's open pull requests:
+Fixes toward DeepSeek's official inference (2026-12-16), each one commit, outside its condition every output byte
+for byte as before; the first two were found in MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT)
+and upstream's open pull requests:
 
 - engine: the sampler's uniform (`sample.cu` `unit()`, `dspark.cu` `nz_gumbel`) held below 1 at its top bin
   (`h >> 40` = 2^24 - 1 rounded to 1.0f, so its Gumbel noise was +inf and a uniformly drawn token won at T > 0,
   top_p 1). Only that bin changes (all 2^24 checked); the form is upstream PR #3 (ofan), the report PR #40 (ajclark).
+- frontend: a tool's namespace given on its function (`tools[].function.namespace`) qualifies the name in the 1017
+  and 1214 prompts as encoding.py does (`server.rs` `tool_payload` dropped it; the tool's own namespace still wins).
 
 ---
 
