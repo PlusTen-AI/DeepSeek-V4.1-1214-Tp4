@@ -30,6 +30,13 @@ and upstream's open pull requests:
   top_p 1). Only that bin changes (all 2^24 checked); the form is upstream PR #3 (ofan), the report PR #40 (ajclark).
 - frontend: a tool's namespace given on its function (`tools[].function.namespace`) qualifies the name in the 1017
   and 1214 prompts as encoding.py does (`server.rs` `tool_payload` dropped it; the tool's own namespace still wins).
+- engine: top-k / top-p draw exactly what their definition draws also when the kept tokens reach past the
+  candidates (`sample_exact.h`, `sample_exact.cuh`, `sample.cu`): such a row (a flat distribution at top_p < 1, a top_k
+  past the known candidates, an empty union) was drawn from an approximation, flagged and never said. It now finds
+  the kept set and the draw over the whole vocabulary by a search on the token order in rounds of the ranks'
+  collective (exact integer masses from float64), the same noise and uniform as before. Rows within the candidates
+  are bit for bit as before. Checked against the float64 definition: `model/tests/sample_exact_test` (host),
+  `sample_exact_gpu_test` (one GPU).
 
 ---
 

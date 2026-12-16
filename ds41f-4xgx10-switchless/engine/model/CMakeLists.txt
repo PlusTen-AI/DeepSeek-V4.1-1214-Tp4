@@ -6,6 +6,13 @@ add_executable(coll_tests tests/coll_tests.cu)
 target_include_directories(coll_tests PRIVATE ${CMAKE_SOURCE_DIR}/attn/tests)
 target_link_libraries(coll_tests dsmodel)
 
+# The sampler's exact top-k / top-p path (sample_exact.h) against its float64 definition: the search on the host
+# (no GPU), and sample.cu's device side of it on one GPU (no ring)
+add_executable(sample_exact_test tests/sample_exact_test.cpp)
+target_include_directories(sample_exact_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+add_executable(sample_exact_gpu_test tests/sample_exact_gpu_test.cu)
+target_include_directories(sample_exact_gpu_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
 # B3: the batch spec step's layout and verdicts (spec_batch.h) against a host reference; host only, no GPU
 add_executable(spec_batch_test tests/spec_batch_test.cu)
 target_include_directories(spec_batch_test PRIVATE ${CMAKE_SOURCE_DIR})

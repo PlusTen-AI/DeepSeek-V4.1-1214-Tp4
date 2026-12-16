@@ -117,9 +117,10 @@ struct SampleRow {
   int32_t token;
   float logprob;   // of token under softmax(logits / T) (T = 1 when greedy), before top-k / top-p
   float value;     // what won: the logit (greedy, top-k / top-p) or the Gumbel-perturbed logit / T
-  uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones
+  uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones (the exact path then drew
+                   // the token: kSampExact)
 };
-enum : uint32_t { kSampApprox = 1 };
+enum : uint32_t { kSampApprox = 1, kSampExact = 2 };
 // One step's result in pinned memory (a ring of kOutSlots, by StepIn::step), the same on every rank. Its
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {

@@ -10,6 +10,7 @@
 #include "comm/ring_dev.cuh"
 #include "common/check.h"
 #include "model/ops.h"
+#include "model/sample_exact.cuh"
 #include "model/spec_batch.h"
 
 namespace model::ops {
@@ -45,22 +46,10 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ uint64_t mix64(uint64_t x) {
-  x ^= x >> 31;
-  x *= 0xBF58476D1CE4E5B9ull;
-  x ^= x >> 29;
-  x *= 0x94D049BB133111EBull;
-  x ^= x >> 32;
-  return x;
-}
-// in (0, 1): the top bin (h >> 40 = 2^24 - 1) rounds to 1.0f (a tie, to even), where -log(-log u) is +inf; it alone
-// is held just below 1, every other bin is as before (dspark/dspark.cu nz_gumbel: the same)
-__device__ __forceinline__ float unit(uint64_t h) {
-  const float u = ((float)(h >> 40) + 0.5f) * (1.0f / 16777216.0f);
-  return u < 1.0f ? u : 0x1.fffffep-1f;
-}
-
-__device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+// mix64, unit (the noise; dspark/dspark.cu nz_gumbel: the same) and better (the order): sample_exact.h
+using samp::better;
+using samp::mix64;
+using samp::unit;
 
 // Block reductions (fixed order, the result in every thread).
 __device__ void block_argmax(float& v, int& i, float* sv, int* si) {
@@ -101,6 +90,41 @@ __device__ float block_max(float v, float* sv) {
   return s;
 }
 
+// ---- the exact top-k / top-p path: sample_exact.h (the search), sample_exact.cuh (a rank's part, the merge) ----
+namespace X = samp::xs;
+using samp::kXHdr;
+using samp::XBins;
+using samp::XSlot;
+using samp::xs_merge;
+using samp::xs_part;
+
+// The grid's OR of v (the block's, thread 0's view), in every thread of every block: a barrier through device
+// memory (every block of a sample grid is resident, as its collective needs). One sample grid runs at a time.
+__device__ unsigned int g_xs_arrive, g_xs_or, g_xs_res;
+__device__ unsigned int g_xs_gen;
+__device__ bool xs_grid_or(int v) {
+  __shared__ unsigned int s_r;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned int gen = *(volatile unsigned int*)&g_xs_gen;
+    if (v) atomicOr(&g_xs_or, 1u);
+    __threadfence();
+    if (atomicAdd(&g_xs_arrive, 1u) == gridDim.x - 1) {
+      g_xs_arrive = 0;
+      g_xs_res = atomicExch(&g_xs_or, 0u);
+      __threadfence();
+      atomicAdd(&g_xs_gen, 1u);
+    } else {
+      while (*(volatile unsigned int*)&g_xs_gen == gen) {
+      }
+    }
+    __threadfence();
+    s_r = *(volatile unsigned int*)&g_xs_res;
+  }
+  __syncthreads();
+  return s_r != 0;
+}
+
 // Candidate bins: a logit l falls in bin floor((m - l) * 4) when that is below 256 (within 64 of the max).
 __device__ __forceinline__ int bin_of(float m, float l) {
   const float d = (m - l) * 4.f;
@@ -129,6 +153,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   __shared__ float uv[kRanks * kCand];
   __shared__ int ui[kRanks * kCand];
   __shared__ uint32_t s_ctl;
+  __shared__ XBins s_bins;      // the exact path's (sample_exact.h)
+  __shared__ X::Row s_x[PER];
+  __shared__ int s_xn[PER];     // row j is on it
 
   wait_prev();
   const int t = threadIdx.x;
@@ -284,6 +311,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const int b = blockIdx.x + j * G;
   ROW_PARAMS
   const RowCand* all_ = all[j];
+  if (t == 0) s_xn[j] = 0;
   if (b < R) {
     // the union of the candidates, sorted (thread k: candidate k)
     int nu = 0;
@@ -318,13 +346,14 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       int tok = Mi;
       float val = M, lp = M * invT - logZ;
       uint32_t fl = 0;
+      bool xneed = false;  // the kept tokens reach past the exactly known candidates: the exact path (below)
       if (!greedy && (!trunc || nu == 0)) {  // Gumbel-max over the whole vocabulary
         float g = -INFINITY, gl = 0.f;
         int gi = INT_MAX;
         for (int r = 0; r < kRanks; ++r)
           if (better(all_[r].gv, all_[r].gi, g, gi)) g = all_[r].gv, gi = all_[r].gi, gl = all_[r].gl;
         tok = gi, val = g, lp = gl * invT - logZ;
-        if (trunc) fl |= kSampApprox;
+        if (trunc) fl |= kSampApprox, xneed = true;
       } else if (trunc) {  // temperature -> top-k -> top-p over the union, one uniform from (seed, position)
         int exact = 0;
         while (exact < nu && uv[exact] > tx) ++exact;
@@ -346,8 +375,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           }
         }
         if (keep > exact) fl |= kSampApprox;
+        xneed = keep > exact || top_k > exact;  // a top-k past them is not known either (nor its renormalisation)
         int pick = keep - 1;
-        if (gum) {
+        if (xneed) {
+        } else if (gum) {
           // couple: the Gumbel-max winner among the kept tokens uv[0 .. keep): token i wins with probability
           // exp(uv[i] / T) / sum over the kept, which is what the walk below draws. The noise is the untruncated
           // sampler's g(seed, position, id), so a draft row and the row that verifies it see the same noise.
@@ -383,8 +414,13 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           if (d != tok) tok = d, val = D, lp = D * invT - logZ;
         }
       }
-      o.row[b] = SampleRow{tok, lp, val, fl};
-      fb[b] = tok;
+      if (xneed) {  // its token comes from the rounds below
+        X::begin(s_x[j], top_k, sp.top_p, T, logZ, sp.seed, pos, gum, kVocab);
+        s_xn[j] = 1;
+      } else {
+        o.row[b] = SampleRow{tok, lp, val, fl};
+        fb[b] = tok;
+      }
       for (int i = 0; i < n_top; ++i) {
         o.top_id[b][i] = i < nu ? ui[i] : -1;
         o.top_lp[b][i] = i < nu ? uv[i] * invT - logZ : -INFINITY;
@@ -394,6 +430,54 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   if (PER > 1) __syncthreads();
   }
 #undef ROW_PARAMS
+  // The exact top-k / top-p path (sample_exact.h), for steps with a truncated row (the same answer in every block:
+  // StepIn): when a row of the grid needs it, every block of every rank runs the rounds, each one more collective,
+  // until no row of the grid needs another (the answer the same on every rank: the rounds' sums are).
+  bool any_trunc = false;
+  for (int r2 = 0; r2 < R; ++r2) {
+    const StepSamp& q2 = in->samp[min(max(in->sess[r2], 0), kMaxSess - 1)];
+    const int k2 = q2.top_k > 0 ? (q2.top_k & (kSampGumbel - 1)) : 0;
+    any_trunc |= q2.temperature > 0.f && (k2 > 0 || q2.top_p < 1.f);
+  }
+  if (any_trunc) {
+    __syncthreads();
+    int mine = 0;
+    for (int j = 0; j < PER; ++j) mine |= s_xn[j];
+    if (xs_grid_or(mine)) {
+      uint64_t q = s;
+      for (bool more = true; more;) {
+        ++q;
+        XSlot* xo = reinterpret_cast<XSlot*>(comm::send_buf(ch, q) + kXHdr);
+        for (int j = 0; j < PER; ++j) {
+          const int b = blockIdx.x + j * G;
+          if (b < R && s_xn[j] && s_x[j].phase != X::kDone) xs_part(s_x[j], logits + (size_t)b * kVocabPart, vocab0, s_bins, xo + b);
+        }
+        comm::post_grid(ch, q, kXHdr + (uint32_t)R * (uint32_t)sizeof(XSlot));
+        comm::wait_all(ch, q);
+        int act = 0;
+        for (int j = 0; j < PER; ++j) {
+          const int b = blockIdx.x + j * G;
+          if (b < R && s_xn[j] && s_x[j].phase != X::kDone) {
+            const XSlot* parts[kRanks];
+            for (int r = 0; r < kRanks; ++r) parts[r] = reinterpret_cast<const XSlot*>(comm::src(ch, q, r) + kXHdr) + b;
+            xs_merge(s_x[j], parts, s_bins);
+          }
+          act |= b < R && s_xn[j] && s_x[j].phase != X::kDone;
+        }
+        more = xs_grid_or(act);
+      }
+      comm::finish_grid(ch, q);
+      if (t == 0)
+        for (int j = 0; j < PER; ++j) {
+          const int b = blockIdx.x + j * G;
+          if (b >= R || !s_xn[j]) continue;
+          const X::Row& x = s_x[j];
+          const float iT = 1.f / (float)x.T;
+          o.row[b] = SampleRow{x.tok, x.val * iT - (float)x.logZ, x.val, kSampExact};
+          fb[b] = x.tok;
+        }
+    }
+  }
   // the last block to finish publishes the step
   __threadfence_system();
   __syncthreads();
@@ -467,6 +551,8 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     return v;
   }();
   if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
+  if (kXHdr + max_rows * sizeof(XSlot) > ch.cap)
+    die("sample: the exact path's %zu bytes exceed the channel's %u", kXHdr + max_rows * sizeof(XSlot), ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
                  counter, ss, relax, lpmin);
