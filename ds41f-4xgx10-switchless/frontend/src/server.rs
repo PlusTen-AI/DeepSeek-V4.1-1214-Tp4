@@ -1326,10 +1326,19 @@ pub(crate) mod tests {
             let engine = EngineClient::start(sock.clone());
             assert!(engine.wait_connected(Duration::from_secs(10)).await.is_some(), "the mock engine");
             let app = App::new(cfg(), tok.clone(), engine);
-            // dropped at its first await, the plan's (spawn_blocking): the task still plans, then drops its output
+            // dropped at its first await, the plan's (spawn_blocking): the task still plans, then drops its output.
+            // Polled once and dropped while the test holds the sessions' lock, so the task cannot finish first
+            // (a zero timeout fires only at the timer's next tick, by which time the plan may have gone through).
             let p = prepare(&cfg(), &json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap();
             let pass = app.gate.enter(&app.engine).await.ok().unwrap();
-            assert!(tokio::time::timeout(Duration::ZERO, start(&app, &p, pass)).await.is_err());
+            {
+                let held = app.sessions.lock().unwrap();
+                let mut fut = Box::pin(start(&app, &p, pass));
+                let pending = std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(fut.as_mut(), cx).is_pending())).await;
+                assert!(pending, "start waits on its plan");
+                drop(fut);
+                drop(held);
+            }
             let t0 = Instant::now();
             while app.sessions.lock().unwrap().len() != 0 {
                 assert!(t0.elapsed() < Duration::from_secs(10), "the dropped request's session stays");
