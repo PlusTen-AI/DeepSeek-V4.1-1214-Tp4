@@ -60,6 +60,36 @@ MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (`99a8e88`, MIT) and upstream
   `norm_nt`; the mask turned it off there, so a session decoded beside others got other rows than alone). Upstream
   PR #19 (grisetio), its engine and docs lines.
 
+Official numerics, bug fixes and robustness (2026-12-17), each one commit; the bug fixes and robustness outside their
+condition every output byte for byte as before. Found or taken from MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks
+(`2e1ff66`, MIT):
+
+- engine: wo_a's input is 1214's (`model.py:787`, the DSpark block's `:1073`): `act_quant(o, 32, ue8m0)` in place,
+  o through e4m3 and back per 32 values, done where the attention kernels finish o (decode, its split combine,
+  prefill; `attn.h` `o_fp8`, `DSGB10_O_FP8`, default 1; 0 gives the earlier bf16 o). On it wo_a runs as W8A8: e4m3 x
+  e4m3 block-scaled MMAs on the FP8 weights as stored (`gemv_woa8`, `gemv_woa8_rows` for decode steps, on gemv_fp8's
+  arithmetic; `gemm_woa8_p` for chunks and wide steps, after MiaAI-Lab's `k_gemm_woa_fp8`); `DSGB10_WOA8` bits 0
+  (decode) and 1 (prefill), default both. The outputs change (the official numerics); every row still computes what it
+  computes in any chunk or step size. Checks: `test_pattn ofp8` (the round trip bit for bit), `test_woa8` (row
+  invariance, fp64).
+- engine: a top-p row whose candidates are all exactly known but hold less than top_p of the mass takes the exact path
+  (`sample.cu`; it was drawn from the union, a smaller nucleus, unflagged).
+- engine: while no flight in the rotation can have a slot, the server loop waits 2 ms between checks and says so once
+  in 10 s (`serve.cpp`; it spun a core with a silent log). The symptom only. From MiaAI-Lab's fork (`537b29f`, njs-io).
+- frontend: a planned fork's base is not evicted before the fork's submit is sent (`session.rs` `fork_pins`,
+  `unpin_fork`; the plan also marks the base used). At the table's limits the base could go and the fork start cold.
+  After MiaAI-Lab's fork.
+- engine: a cold plan reads no session back from the disk tier (`serve.cpp` `unspill` asks `choose()` first; a cold
+  restart frees the stored state instead of dropping it from 0, a cold fork copies no snapshots). From MiaAI-Lab's fork.
+- comm: a rank leaves the ring within ~0.4 s when a neighbour's process ends (`peers.h`, `ring.cpp`: the proxy polls
+  the bootstrap sockets for their closing every 10 ms, the main thread's barrier and allgather do the same on a closed
+  socket; exit 3, no core), so the whole ring goes down, not after the 120 s step watchdog. Model-checked
+  (`comm/tests/peers_model.cpp`). From MiaAI-Lab's fork (`d92ae50`, #17).
+- engine: a request whose logits hold a NaN or an inf ends with an error (DONE `kError`) at that row and its session is
+  dropped; the other requests of the step go on (`sample.cu` `kSampNumerical` from the partition sums, `cmd.cpp`
+  `kEndNumerical`, `serve.cpp`; the routers and the draft module's argmax give a NaN row valid ids). `DSGB10_FAULT_TOKEN`
+  (tests only) starts rows fed a token from NaN. After MiaAI-Lab's fork's quarantine (v1.2).
+
 ---
 
 # v2 (2026-11-19)

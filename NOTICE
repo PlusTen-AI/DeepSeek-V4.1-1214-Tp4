@@ -23,6 +23,10 @@ with its licence:
 - `ds41f-4xgx10-switchless/golden/long.messages.json`: the golden agentic transcript carries, as tool
   results, excerpts of CPython 3.12's standard library (`json`, `textwrap`, `heapq`), under the PSF License
   2.0 (https://docs.python.org/3/license.html).
+- From MiaAI-Lab's DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (https://github.com/MiaAI-Lab, commit `2e1ff66`, MIT, a
+  derivative of this project): `ds41f-4xgx10-switchless/engine/kernels/prefill.cu` `k_gemm_woa8` (its
+  `k_gemm_woa_fp8`), `engine/comm/peers.h`, `engine/comm/tests/peers_model.cpp`, `peers_mutants.py` and the ring's
+  neighbour checks in `engine/comm/ring.cpp` (its `d92ae50`), and the forms of the fixes CHANGES.md credits to it.
 - Not vendored, fetched at build or run time under their own licences: the Rust crates of
   `frontend/Cargo.lock`; MiaAI-Lab's sparkDash (Apache-2.0), which `bench/sparkdash` drives from a
   separate checkout.
