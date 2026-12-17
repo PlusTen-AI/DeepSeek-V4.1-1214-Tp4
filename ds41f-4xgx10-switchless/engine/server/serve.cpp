@@ -825,14 +825,18 @@ class Server {
     forget_evicted();  // dropped from the disk tier to make room
   }
   // A request's session (or a fork's base) that was spilled comes back to the store before its plan
-  // sees it. The slots' sessions stay where they are (every command pins them).
-  void unspill(const fe::SubmitHeader& h) {
+  // sees it. The slots' sessions stay where they are (every command pins them). Not when the plan would be
+  // cold anyway: choose() on the disk tier's record (its pages, snapshots and end, as stored) finds no restart
+  // point for this prompt, so the read would only push other sessions out of the store.
+  void unspill(const fe::SubmitHeader& h, const std::vector<int32_t>& prompt) {
     Session* x = find(h.session_id);
     uint64_t id = h.session_id;
     if (!x && h.base_session_id) x = find(h.base_session_id), id = h.base_session_id;
     if (!x) return;
     const model::Model::StateInfo si = m_.state_info(x->h);
     if (!si.on_disk) return;
+    const int n = (int)prompt.size();
+    if (choose(*x, false, std::min(lcp(x->hist, prompt), n - 1), n).q == 0) return;
     const double t0 = now_s();
     state({{kStUnspill, x->h, 0, 0}});
     m_.drain();
@@ -1010,7 +1014,7 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    unspill(h);
+    unspill(h, prompt);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
@@ -1080,8 +1084,13 @@ class Server {
       if (!src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
       if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
       if (pl.how == kEnd) v.push_back({kStRestoreEnd, src->h, 0, 0});
-      if (src != S) v.push_back({kStCopySnaps, src->h, S->h, q});  // a fork: src's snapshots are S's too
-      else v.push_back({kStDrop, S->h, q, 0});                     // S forgets what follows q
+      // a fork: src's snapshots are S's too (a cold one has none to take: copying would read a spilled base back)
+      if (src != S) {
+        if (q > 0) v.push_back({kStCopySnaps, src->h, S->h, q});
+      } else {  // S forgets what follows q; from 0 that is all of it (a drop would leave a spilled one's empty
+                // record on disk, which the next save reads back)
+        v.push_back({q ? kStDrop : kStFree, S->h, q, 0});
+      }
     }
     // the new live state's exact ranges
     if (pl.how == kCold) S->lo = S->clo = S->w = 0;
