@@ -326,7 +326,7 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 // act_quant(y) into q/qs. N and group_rows multiples of 128.
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
-// W8A8 wo_a for chunks (woa8_bits() below): x (bf16 o on the e4m3 grid, attn::o_fp8()) act_quant'ed per 32 as each
+// W8A8 wo_a for chunks (woa8_bits() above): x (bf16 o on the e4m3 grid, attn::o_fp8()) act_quant'ed per 32 as each
 // K-stage loads, e4m3 x e4m3 block-scaled MMAs on the FP8 weights as stored, out act_quant(bf16(y)) into q / qs.
 // Same layouts as gemm_woa_p; N and group_rows multiples of 64. Any M, any tile shape: the same bits per row.
 void gemm_woa8_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
