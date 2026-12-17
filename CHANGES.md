@@ -69,8 +69,9 @@ condition every output byte for byte as before. Found or taken from MiaAI-Lab's 
   prefill; `attn.h` `o_fp8`, `DSGB10_O_FP8`, default 1; 0 gives the earlier bf16 o). On it wo_a runs as W8A8: e4m3 x
   e4m3 block-scaled MMAs on the FP8 weights as stored (`gemv_woa8`, `gemv_woa8_rows` for decode steps, on gemv_fp8's
   arithmetic; `gemm_woa8_p` for chunks and wide steps, after MiaAI-Lab's `k_gemm_woa_fp8`); `DSGB10_WOA8` bits 0
-  (decode) and 1 (prefill), default both. The outputs change (the official numerics); every row still computes what it
-  computes in any chunk or step size. Checks: `test_pattn ofp8` (the round trip bit for bit), `test_woa8` (row
+  (decode) and 1 (prefill), default neither: served, bit 0 cost +0.5 % decode GPU ms and bit 1 gained nothing, and the
+  bf16 wo_a on the round-tripped o is model.py's own arithmetic. The outputs change (the official numerics); every row
+  still computes what it computes in any chunk or step size. Checks: `test_pattn ofp8` (the round trip bit for bit), `test_woa8` (row
   invariance, fp64).
 - engine: a top-p row whose candidates are all exactly known but hold less than top_p of the mass takes the exact path
   (`sample.cu`; it was drawn from the union, a smaller nucleus, unflagged).
@@ -89,6 +90,10 @@ condition every output byte for byte as before. Found or taken from MiaAI-Lab's 
   dropped; the other requests of the step go on (`sample.cu` `kSampNumerical` from the partition sums, `cmd.cpp`
   `kEndNumerical`, `serve.cpp`; the routers and the draft module's argmax give a NaN row valid ids). `DSGB10_FAULT_TOKEN`
   (tests only) starts rows fed a token from NaN. After MiaAI-Lab's fork's quarantine (v1.2).
+- engine: so does a request a prompt row of which goes NaN or inf without being sampled: the FP8 quantisers clamp a
+  NaN to a finite value (`quant_e4m3`), so its KV, compressed and index entries showed nothing; each prefill chunk
+  checks its rows' last mixes (`dsk::nonfinite_any`, all-gathered, ~50 us a chunk; `Model::prefill_nonfinite`), and a
+  short remainder run as a step is checked on every row. Check: `test_pattn nonfinite`.
 
 ---
 

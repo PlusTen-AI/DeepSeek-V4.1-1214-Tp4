@@ -177,13 +177,16 @@ void gemv_woa8(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, co
                int group_rows, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs);
 void gemv_woa8_rows(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
                     int group_rows, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs);
-// DSGB10_WOA8 (bits; default 3 = both): bit 0 the decode steps' wo_a through gemv_woa8 / gemm_woa8_p, bit 1 the
+// DSGB10_WOA8 (bits; default 0 = neither): bit 0 the decode steps' wo_a through gemv_woa8 / gemm_woa8_p, bit 1 the
 // prefill chunks' through gemm_woa8_p. Only with attn::o_fp8() (the W8A8 kernels need o on the e4m3 grid; without it
-// they would quantise o where the bf16 path does not).
+// they would quantise o where the bf16 path does not). Off by default: on the served path (2026-12-17, slots 16)
+// the decode steps took +0.5 % GPU ms with bit 0 (+1.6 % at 7-8 rows) and the prefill gained nothing with bit 1
+// (8K / 128K chunks within 0.3 %); the bf16 wo_a on the round-tripped o is model.py's own arithmetic (bf16 einsum on
+// the dequantised FP8 weights), the W8A8 kernels the same products in another sum order.
 inline int woa8_bits() {
   static const int b = [] {
     const char* v = std::getenv("DSGB10_WOA8");
-    return v ? std::atoi(v) & 3 : 3;
+    return v ? std::atoi(v) & 3 : 0;
   }();
   return b;
 }
