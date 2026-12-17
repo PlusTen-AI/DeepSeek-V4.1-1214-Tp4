@@ -92,6 +92,16 @@ The official files' own values (`EXPECT=official`), `ced28`'s `de99bfce6ea96ba8`
 [engine.md § The official checkpoint's weights](../docs/engine.md#the-official-checkpoints-weights-2026-10-13):
 `tf` c7605e0b6ba8d9d2, the four 1k decodes 7941647b162df1a8, `temp` 02ef3e0858d7eb45, `ced16` 8790ee9388f4abd8.
 
+### The 1214 checkpoint (2026-12-17)
+
+deepseek-ai's DeepSeek-V4.1-Flash-1214 as this fork serves it (its rank files), with the defaults since then
+(`DSGB10_O_FP8=1`: 1214 model.py's act_quant of o before wo_a; `DSGB10_WOA8=0`), `EXPECT=0` and the tokens-only
+directory (`make_cedcheck.py --tokens-only`) as G and C; binary from commit `d4f1e7f` (sha256 b4920d4a1b4ca3a6):
+
+| tf | k1 = nol2pf = fp8 = bf16 | temp | ced16 | ced28 |
+|---|---|---|---|---|
+| `9f6c31477fbc1e09` | `66deadd14db55e48` | `81a372ec0444388e` | `f02f801667ed3b72` | `6f0779e69981027a` |
+
 ## Files
 
 `manifest.json` lists every array with shape, dtype, positions and meaning. bf16 tensors are stored as
