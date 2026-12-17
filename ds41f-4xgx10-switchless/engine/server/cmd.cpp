@@ -1137,6 +1137,8 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       wd.started = now_s();
       m.wait(run_rows(m, c));
       wd.started = 0;
+    } else if (c.op == kCmdPfDrop) {
+      m.prefill_drop_lookups();
     } else if (c.op != kCmdState) {
       die("rank %d: unknown command %d", rank, c.op);
     }

@@ -1181,6 +1181,7 @@ class Server {
     model::SampleOut first{};
     int first_row = 0;
     bool cancelled = false, nonfinite = false;
+    bool lookups = false;  // the last chunk started the next one's Engram lookups (c.next), which has not run yet
     while (pos < n) {
       if (Io::cancelled(f.rq)) {
         cancelled = true;
@@ -1209,6 +1210,7 @@ class Server {
         std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
         issue(c);
         const uint64_t k = run_rows(m_, c);
+        lookups = false;
         first = m_.wait(k);
         tu.rows_ms += m_.last_gpu_ms();
         first_row = R - 1;
@@ -1222,6 +1224,7 @@ class Server {
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
         const uint64_t k = run_prefill(m_, c);
+        lookups = c.next > 0;
         if (k != ~0ull) first = m_.wait(k), first_row = 0;
         if (!last) m_.drain();  // the last chunk's tail (the draft windows' seeding) drains after tok0 is out
         if (!last) tu.add_split(m_);
@@ -1239,6 +1242,12 @@ class Server {
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
+    }
+    if (lookups && pos < n) {  // left before the chunk whose Engram lookups were started: every rank drops them
+      Cmd c{};
+      c.op = kCmdPfDrop;
+      issue(c);
+      m_.prefill_drop_lookups();
     }
     if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};

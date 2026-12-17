@@ -79,6 +79,10 @@ enum : int32_t {
   // vision (docs/vision.md): n image spans for the prefill chunks that follow (Model::set_images; n = 0 clears
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
+  // a prompt left before its next chunk (cancelled, or a numerical fault): the Engram lookups that chunk's
+  // predecessor started for it (kCmdPrefill's next) are dropped, so that no other chunk at the same positions takes
+  // them (Model::prefill_drop_lookups)
+  kCmdPfDrop = 22,
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {

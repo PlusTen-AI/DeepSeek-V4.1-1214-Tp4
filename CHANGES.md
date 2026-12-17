@@ -96,6 +96,10 @@ condition every output byte for byte as before. Found or taken from MiaAI-Lab's 
   NaN to a finite value (`quant_e4m3`), so its KV, compressed and index entries showed nothing; each prefill chunk
   checks its rows' last mixes (`dsk::nonfinite_any`, all-gathered, ~50 us a chunk; `Model::prefill_nonfinite`), and a
   short remainder run as a step is checked on every row. Check: `test_pattn nonfinite`.
+- engine: a prompt left between its chunks (cancelled, or a numerical fault) drops the Engram lookups its last chunk
+  started for the next one (`kCmdPfDrop`, `Model::prefill_drop_lookups`, every rank); they stayed and a chunk of
+  another sequence at the same positions and rows took them (another prompt's Engram rows). Only on that path; the
+  others as before. Check: `engine/server/tests/engram_cut_test.py`.
 
 ---
 

@@ -812,6 +812,12 @@ uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std:
   return d_->prefill(a, M, sp, handle, snaps, ced);
 }
 
+void Model::prefill_drop_lookups() {
+  if (!d_->pf) return;
+  Prefill& p = *d_->pf;
+  p.e_pos0[0] = p.e_pos0[1] = -1;  // a lookup still writing a set's buffers: prefill_engram waits for it on reuse
+}
+
 bool Model::prefill_nonfinite() const {
   const Prefill* p = d_->pf.get();
   if (!p) return false;

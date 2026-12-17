@@ -284,6 +284,9 @@ class Model {
   // After the last prefill chunk has finished (a drain(), or wait() for its sample): whether a row of it, on any
   // rank, held a NaN or an inf in its stream (the numerical fault of a prompt position that is not sampled)
   bool prefill_nonfinite() const;
+  // The Engram lookups started for a next chunk (prefill_lookup, or a chunk's own start of them) that will not run:
+  // forgotten, so that a chunk of another sequence at the same positions starts its own. Every rank alike.
+  void prefill_drop_lookups();
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.
