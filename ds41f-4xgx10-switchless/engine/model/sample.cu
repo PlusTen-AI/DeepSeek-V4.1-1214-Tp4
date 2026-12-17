@@ -367,15 +367,21 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         }
         int keep = K;
         float cum = 0.f;
+        bool reached = false;
         for (int i = 0; i < K; ++i) {
           cum += expf(uv[i] * invT - lz);
           if (cum >= sp.top_p) {
             keep = i + 1;
+            reached = true;
             break;
           }
         }
-        if (keep > exact) fl |= kSampApprox;
-        xneed = keep > exact || top_k > exact;  // a top-k past them is not known either (nor its renormalisation)
+        // a top-k past them is not known either (nor its renormalisation); and without a top-k, a union whose mass
+        // stays below top_p (every candidate exactly known, exact == nu) keeps tokens past the union too: the
+        // nucleus is not the union then, whatever keep says
+        const bool short_p = !reached && top_k == 0;
+        if (keep > exact || short_p) fl |= kSampApprox;
+        xneed = keep > exact || top_k > exact || short_p;
         int pick = keep - 1;
         if (xneed) {
         } else if (gum) {
