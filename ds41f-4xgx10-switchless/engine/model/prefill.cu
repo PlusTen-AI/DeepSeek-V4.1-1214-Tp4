@@ -111,6 +111,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     CUDA_CHECK(cudaEventCreateWithFlags(&p.ev_cs, cudaEventDisableTiming));
   }
   p.tok_h = halloc<int32_t>(M);
+  p.nf = dalloc<int>(4);
+  p.nf_all = dalloc<int>(4 * kRanks);
+  p.nf_h = halloc<int>(4 * kRanks);
+  std::fill(p.nf_h, p.nf_h + 4 * kRanks, 0);
   p.ced_rows = dalloc<uint8_t>((size_t)kReplay * kCedRow);
   p.ced_gath = dalloc<uint8_t>((size_t)kRanks * kReplay * kCedRow);
   std::fill(p.ced_pos, p.ced_pos + kReplay, -1);
@@ -697,6 +701,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     if (uint8_t* b = state_snap_buf(handle, s)) snaps.emplace_back(s, b);  // none: the store had no room
   }
   p.rq = q_rows(M), p.r0 = rank * p.rq, p.n = std::max(0, std::min(p.rq, M - p.r0));
+  CUDA_CHECK(cudaMemsetAsync(p.nf, 0, 4 * sizeof(int), st));
   const int slot = (int)(n_steps % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[0], st));
@@ -734,6 +739,11 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     ffn_p(L, M);
   }
   p.e_pos0[set] = -1;  // used
+  // A NaN or inf in a row's stream: its mixes for the last layer's attention (CED: layer 20's, the input of the
+  // projection and the replay records) are non-finite, as the stream stays so once it is (hc_post keeps it, every
+  // sublayer adds to it). Its KV, compressed and index entries do not show it (the FP8 quantisers clamp a NaN to
+  // +-448), so the rows are checked here; the request ends with the numerical fault (Model::prefill_nonfinite)
+  if (p.n > 0) dsk::nonfinite_any(p.a_pre, (size_t)p.n * kHc, p.nf, st);
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!ced && !feat_dir().empty()) feat_write(p, ch, a, M, rank, hist.data() + a, st);  // drafter2: feature dump
   if (ced) {
@@ -744,8 +754,12 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       for (const auto& sn : snaps)
         if (sn.first == a + M) at_end.push_back(sn);
       ced_replay(a + M, at_end);
+      if (p.n > 0) dsk::nonfinite_any(p.a_pre, (size_t)p.n * kHc, p.nf, st);  // the replay's rows at layer 39
     }
   }
+  // every rank's flag to every rank, and to the host before the head (a wait() for the sample covers it)
+  comm::allgather(ch, p.nf, p.nf_all, 4 * sizeof(int), st);
+  CUDA_CHECK(cudaMemcpyAsync(p.nf_h, p.nf_all, 4 * sizeof(int) * kRanks, cudaMemcpyDeviceToHost, st));
   CUDA_CHECK(cudaEventRecord(ev_pf[2], st));
   const int Mh = ced ? kReplay : M;  // the rows of the pass the head reads
   uint64_t n = ~0ull;
@@ -796,6 +810,14 @@ void Model::prefill_lookup(int a, int M) {
 
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced) {
   return d_->prefill(a, M, sp, handle, snaps, ced);
+}
+
+bool Model::prefill_nonfinite() const {
+  const Prefill* p = d_->pf.get();
+  if (!p) return false;
+  for (int r = 0; r < kRanks; ++r)
+    if (p->nf_h[4 * r]) return true;
+  return false;
 }
 
 }  // namespace model

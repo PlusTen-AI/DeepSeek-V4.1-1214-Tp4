@@ -69,6 +69,9 @@ struct Prefill {
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
   cudaEvent_t ev_grp[kColGroups], ev_cs;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
+  // non-finite rows (Model::prefill_nonfinite): this rank's flag (4 ints, [0] used), every rank's (all-gathered),
+  // and their pinned copy for the host
+  int *nf = nullptr, *nf_all = nullptr, *nf_h = nullptr;
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
   // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last
   // encoder chunk (a chunk that does not continue it starts a new run of positions)

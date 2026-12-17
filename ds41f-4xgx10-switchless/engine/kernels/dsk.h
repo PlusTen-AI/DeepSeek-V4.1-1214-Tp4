@@ -26,6 +26,10 @@ constexpr int kMaxUnion = kMaxRows * kTopK;  // distinct experts one MoE call ca
 // The rows a call's kernels are built for: 8 up to 8 rows, 16 above.
 constexpr int row_budget(int M) { return M <= kLowRows ? kLowRows : kMaxRows; }
 
+// *flag = 1 when any of v[0, n) is NaN or inf (else *flag is left as it is). The prefill's check of its rows'
+// mixes (model/prefill.cu): a row whose stream went NaN or inf gets non-finite mixes there, while every FP8
+// act_quant / KV quantiser clamps a NaN to a finite value (quant_e4m3: fmaxf/fminf), so nothing downstream shows it.
+void nonfinite_any(const float* v, size_t n, int* flag, cudaStream_t st);
 // bf16 x [M][K] -> e4m3 q [M][K] + ue8m0 s [M][K/32], bit-exact with the reference's act_quant.
 void act_quant(const __nv_bfloat16* x, int M, int K, uint8_t* q, uint8_t* s, cudaStream_t st);
 

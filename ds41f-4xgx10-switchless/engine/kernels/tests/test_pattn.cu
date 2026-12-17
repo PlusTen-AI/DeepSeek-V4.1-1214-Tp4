@@ -1016,6 +1016,97 @@ void test_mhc_rows() {
   dsk::hc_boundary_tuning(0, -1);
 }
 
+
+// A NaN or an inf in a row's stream (res) or its sublayer output (sub): the boundary's mixes for that row are
+// non-finite (what model/prefill.cu checks with dsk::nonfinite_any, as the FP8 quantisers clamp a NaN away), and
+// every other row's outputs keep their bits; the default kernel and the split one alike
+void test_mhc_nonfinite() {
+  constexpr int T = 64;
+  std::mt19937 rng(93);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> hfn(24 * attn::kHcDim), hsc = {0.3f, 0.2f, 0.4f}, hb(24), hpart((size_t)T * 25);
+  for (auto& v : hfn) v = nd(rng) * 0.01f;
+  for (auto& v : hb) v = nd(rng);
+  for (int r = 0; r < T; ++r) {
+    for (int i = 0; i < 24; ++i) hpart[(size_t)r * 25 + i] = nd(rng) * 3.f;
+    hpart[(size_t)r * 25 + 24] = (float)attn::kHcDim;
+  }
+  Dev<float> fn(hfn.data(), hfn.size()), scale(hsc.data(), 3), base(hb.data(), 24), part(hpart.data(), hpart.size());
+  Dev<uint32_t> parts(dsk::hc_fn_parts_bytes() / 4);
+  dsk::hc_fn_parts(fn.p, parts.p, 0);
+  Dev<uint16_t> res((size_t)T * attn::kHcDim), sub((size_t)T * attn::kDim);
+  rnd_bf16(res, 2.0f);
+  rnd_bf16(sub, 0.7f);
+  Dev<float> pre(T * 4), post(T * 4), comb(T * 16);
+  attn::hc_finish(part.p, T, scale.p, base.p, pre.p, post.p, comb.p, 0);
+  auto hn = host_bf16(attn::kDim, 9, 0.5f, 1.5f);
+  Dev<uint16_t> nw(hn.data(), hn.size()), y((size_t)T * attn::kHcDim), x((size_t)T * attn::kDim);
+  Dev<uint8_t> xq((size_t)T * attn::kDim), xs((size_t)T * attn::kDim / 32);
+  Dev<float> po(T * 4), qo(T * 4), co(T * 16);
+  Dev<int> flag(1);
+  dsk::HcBoundary a;
+  a.sub = sub.p, a.res = res.p, a.pre = pre.p, a.post = post.p, a.comb = comb.p, a.fn_parts = parts.p;
+  a.scale = scale.p, a.base = base.p, a.norm_w = nw.p, a.y = y.p, a.x_out = x.p, a.xq = xq.p, a.xs = xs.p;
+  a.pre_out = po.p, a.post_out = qo.p, a.comb_out = co.p;
+  struct Out {
+    std::vector<uint8_t> b[7];
+    int flag;
+  };
+  auto bytes = [](const auto& d) {
+    auto h = d.host();
+    std::vector<uint8_t> v(h.size() * sizeof(h[0]));
+    std::memcpy(v.data(), h.data(), v.size());
+    return v;
+  };
+  auto run = [&](int split) {
+    dsk::hc_boundary_split(split ? 512 : 0);
+    dsk::hc_boundary_p(a, T, 0);
+    int z = 0;
+    CUDA_CHECK(cudaMemcpy(flag.p, &z, 4, cudaMemcpyHostToDevice));
+    dsk::nonfinite_any(po.p, (size_t)T * 4, flag.p, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    dsk::hc_boundary_split(0);
+    Out o;
+    o.b[0] = bytes(y), o.b[1] = bytes(x), o.b[2] = bytes(xq), o.b[3] = bytes(xs), o.b[4] = bytes(po), o.b[5] = bytes(qo);
+    o.b[6] = bytes(co);
+    o.flag = flag.host()[0];
+    return o;
+  };
+  const size_t rowb[7] = {attn::kHcDim * 2, attn::kDim * 2, attn::kDim, attn::kDim / 32, 16, 16, 64};
+  const Out clean = run(0), clean_s = run(1);
+  // the faults: res row 5 copy 1 a NaN, res row 9 copy 3 +inf, sub row 13 a NaN, sub row 20 -inf
+  auto hr = res.host();
+  auto hs = sub.host();
+  hr[(size_t)5 * attn::kHcDim + attn::kDim + 77] = 0x7FC0;
+  hr[(size_t)9 * attn::kHcDim + 3 * attn::kDim + 4000] = 0x7F80;
+  hs[(size_t)13 * attn::kDim + 12] = 0x7FC0;
+  hs[(size_t)20 * attn::kDim + 3] = 0xFF80;
+  CUDA_CHECK(cudaMemcpy(res.p, hr.data(), hr.size() * 2, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(sub.p, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice));
+  const int bad_rows[4] = {5, 9, 13, 20};
+  for (int split = 0; split < 2; ++split) {
+    const Out o = run(split);
+    const Out& ref = split ? clean_s : clean;
+    int nonfin = 0;
+    size_t other = 0;
+    for (int r : bad_rows) {
+      const float* pr = reinterpret_cast<const float*>(o.b[4].data()) + r * 4;
+      bool any = false;
+      for (int j = 0; j < 4; ++j) any = any || !std::isfinite(pr[j]);
+      nonfin += any;
+    }
+    for (int k = 0; k < 7; ++k)
+      for (int r = 0; r < T; ++r) {
+        if (r == 5 || r == 9 || r == 13 || r == 20) continue;
+        other += std::memcmp(o.b[k].data() + r * rowb[k], ref.b[k].data() + r * rowb[k], rowb[k]) != 0;
+      }
+    const bool ok = nonfin == 4 && other == 0 && o.flag == 1 && ref.flag == 0;
+    if (!ok) ++g_failures;
+    std::printf("mhc non-finite rows (%s): %d of 4 faulty rows with non-finite pre, %zu other rows' outputs differ, "
+                "flag %d (clean %d) %s\n", split ? "split kernel" : "default kernel", nonfin, other, o.flag, ref.flag,
+                ok ? "ok" : "FAIL");
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1059,6 +1150,7 @@ int main(int argc, char** argv) {
     test_mhc_synth(37, g_root + "/mhc");
   }
   if (want("mhc") || want("mhcrows")) test_mhc_rows();
+  if (want("mhc") || want("nonfinite")) test_mhc_nonfinite();
   std::printf("%s (%d failing checks)\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;
 }

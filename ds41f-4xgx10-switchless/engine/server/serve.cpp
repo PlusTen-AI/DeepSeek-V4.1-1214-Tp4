@@ -1180,7 +1180,7 @@ class Server {
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
-    bool cancelled = false;
+    bool cancelled = false, nonfinite = false;
     while (pos < n) {
       if (Io::cancelled(f.rq)) {
         cancelled = true;
@@ -1228,6 +1228,13 @@ class Server {
         else tu.pending = true;
         ++tu.chunks;
         S->w = std::max(S->w, pos + R);
+        // a row of the chunk went NaN or inf (prefill_nonfinite; read after the drain, or the sample's wait):
+        // the request ends with the numerical fault and its session is dropped, as when its sampled row is
+        if (m_.prefill_nonfinite()) {
+          nonfinite = true;
+          pos += R;
+          break;
+        }
       }
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
@@ -1251,16 +1258,18 @@ class Server {
       m_.drain();
       wd_.started = 0;
     };
-    if (cancelled || Io::cancelled(f.rq)) {
-      drain();
-      return ended(f, fe::kCancelled);
-    }
-
-    // ---- the token, the next to feed; then the last chunk's tail drains
-    if (first.row[first_row].flags & model::ops::kSampNumerical) {
+    // a numerical fault: a prompt row's stream (nonfinite), or a sampled row (a short remainder runs as a step that
+    // samples each of its rows; the token is the last's)
+    bool numerical = nonfinite;
+    for (int i = 0; i <= first_row && !numerical; ++i) numerical = (first.row[i].flags & model::ops::kSampNumerical) != 0;
+    if (numerical) {
       drain();
       f.err = kNumericalFault;
       return ended(f, fe::kError);
+    }
+    if (cancelled || Io::cancelled(f.rq)) {
+      drain();
+      return ended(f, fe::kCancelled);
     }
     const int32_t tok0 = first.row[first_row].token;
     tokens(f.rq, first, first_row);

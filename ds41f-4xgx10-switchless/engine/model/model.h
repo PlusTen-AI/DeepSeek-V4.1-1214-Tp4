@@ -281,6 +281,9 @@ class Model {
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false);
+  // After the last prefill chunk has finished (a drain(), or wait() for its sample): whether a row of it, on any
+  // rank, held a NaN or an inf in its stream (the numerical fault of a prompt position that is not sampled)
+  bool prefill_nonfinite() const;
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.
