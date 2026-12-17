@@ -226,6 +226,103 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   tr.report(name, "attn");
 }
 
+// ---- o_fp8 (1214 model.py:787, act_quant(o, 32, ue8m0, inplace) before wo_a) ------------------------------------
+// The reference's round trip on host: per 32 values amax (clamped at 1e-4), s = 2^ceil(log2(amax / 448)) from the fp32
+// bits, e4m3 RNE of clamp(x / s), times s, back to bf16 (exact). Also the e4m3 byte and the scale byte.
+uint8_t h_e4m3_rne(float x) {  // |x| <= 448; nearest code, ties to the even code
+  static std::vector<float> t;
+  if (t.empty())
+    for (int c = 0; c < 0x7F; ++c) t.push_back(h_e4m3((uint8_t)c));
+  const float a = std::fabs(x);
+  int best = 0;
+  for (int c = 1; c < 0x7F; ++c) {
+    const float d = std::fabs(t[c] - a), db = std::fabs(t[best] - a);
+    if (d < db || (d == db && (c & 1) == 0 && (best & 1))) best = c;
+  }
+  return (uint8_t)(best | (x < 0 && best ? 0x80 : 0));
+}
+void h_o_fp8(const uint16_t* in, uint16_t* out, uint8_t* q, uint8_t* sc, size_t n) {
+  for (size_t b = 0; b < n / 32; ++b) {
+    float amax = 0.f;
+    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(bf2f(in[32 * b + i])));
+    float v = std::max(amax, 1e-4f) * (1.0f / 448.0f);
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    const uint32_t e = ((u >> 23) & 0xFF) + ((u & 0x7FFFFF) != 0);
+    sc[b] = (uint8_t)e;
+    for (int i = 0; i < 32; ++i) {
+      const float x = std::min(std::max(std::ldexp(bf2f(in[32 * b + i]), 127 - (int)e), -448.0f), 448.0f);
+      const uint8_t c = h_e4m3_rne(x);
+      q[32 * b + i] = c;
+      out[32 * b + i] = h_f2bf(std::ldexp(h_e4m3(c), (int)e - 127));
+    }
+  }
+}
+// Decode (one CTA a row, and split-K with the combine kernel) and prefill attention with o_fp8 off and on: the "on"
+// output must be the host round trip of the "off" one bit for bit, and the decode kernels' e4m3 / scale bytes its own.
+void test_o_fp8(int R, int ctx, int kmax) {
+  char name[96];
+  std::snprintf(name, sizeof name, "o_fp8 R=%d ctx=%d kmax=%d", R, ctx, kmax);
+  const int p0 = ctx - R, maxpos = ctx + 16, ncap = ctx / 2 + 1;
+  Dev<float2> table((size_t)maxpos * 32);
+  attn::rope_table_build(table.p, maxpos, true, 0);
+  std::vector<int> ph(R);
+  for (int r = 0; r < R; ++r) ph[r] = p0 + r;
+  Dev<int> pos(ph.data(), R);
+  const size_t n = (size_t)R * 16 * 512;
+  Dev<uint16_t> q(n), o0(n), o1(n);
+  Dev<uint8_t> oq(n), os(n / 32);
+  rnd_bf16(q, 3.0f);
+  const int slots = R + 127;
+  Dev<uint8_t> wkv((size_t)slots * 512), wsc((size_t)slots * 16), ckv((size_t)ncap * 256), csc((size_t)ncap * 32);
+  rnd_u8(wkv, 0x77, 0);
+  rnd_u8(wsc, 7, 112);
+  rnd_u8(ckv, 0xFF, 0);
+  rnd_u8(csc, 0x1F, 0x10);
+  Dev<float> sink(16);
+  rnd_f32(sink, 2.0f);
+  std::vector<int> th((size_t)R * std::max(kmax, 1), -1);
+  for (int r = 0; r < R && kmax > 0; ++r)
+    for (int i = 0; i < std::min(kmax, (ph[r] + 1) / 2); ++i) th[(size_t)r * kmax + i] = (int)(((uint64_t)i * 7919 + r) % ((ph[r] + 1) / 2));
+  for (int r = 0; r < R && kmax > 0; ++r) std::sort(th.begin() + (size_t)r * kmax, th.begin() + (size_t)r * kmax + std::min(kmax, (ph[r] + 1) / 2));
+  Dev<int> topk(th.data(), th.size());
+  attn::Window win{wkv.p, wsc.p, -1, p0 - 127};
+  attn::Compressed cc{ckv.p, csc.p, ncap};
+  Dev<float> po((size_t)R * 16 * 16 * 512), pml((size_t)R * 16 * 16 * 2);
+  const int saved = attn::o_fp8_flag();
+  std::vector<uint16_t> want(n);
+  std::vector<uint8_t> wq(n), ws(n / 32);
+  for (int splits : {1, 2 + kmax / 64}) {  // attn_kernel's own epilogue, then the combine kernel's
+    attn::o_fp8_flag() = 0;
+    attn::sparse_attn(q.p, pos.p, {}, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, o0.p, splits,
+                      attn::AttnScratch{po.p, pml.p, 16}, 0);
+    attn::o_fp8_flag() = 1;
+    attn::sparse_attn(q.p, pos.p, {}, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, o1.p, splits,
+                      attn::AttnScratch{po.p, pml.p, 16}, 0, false, oq.p, os.p);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto h0 = o0.host(), h1 = o1.host(), hq = oq.host(), hs = os.host();
+    h_o_fp8(h0.data(), want.data(), wq.data(), ws.data(), n);
+    char nm[128];
+    std::snprintf(nm, sizeof nm, "%s decode splits=%d", name, splits);
+    report(std::string(nm) + " o", cmp_bf16(h1.data(), want.data(), n), true);
+    int64_t bad = 0;
+    for (size_t i = 0; i < n; ++i) bad += hq[i] != wq[i] && !((hq[i] & 0x7F) == 0 && (wq[i] & 0x7F) == 0);
+    for (size_t i = 0; i < n / 32; ++i) bad += hs[i] != ws[i];
+    std::printf("%-44s e4m3 / scale bytes differing: %lld %s\n", (std::string(nm) + " bytes").c_str(), (long long)bad,
+                bad ? "FAIL" : "ok");
+    if (bad) ++g_failures;
+  }
+  attn::o_fp8_flag() = 0;
+  dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, o0.p, 0);
+  attn::o_fp8_flag() = 1;
+  dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, o1.p, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  auto h0 = o0.host(), h1 = o1.host();
+  h_o_fp8(h0.data(), want.data(), wq.data(), ws.data(), n);
+  report(std::string(name) + " prefill o", cmp_bf16(h1.data(), want.data(), n), true);
+  attn::o_fp8_flag() = saved;
+}
+
 // ---- reference cases (gen_attn.py) -------------------------------------------------------------------
 struct Case {
   std::string dir, json;
@@ -924,6 +1021,12 @@ int main(int argc, char** argv) {
   g_root = argc > 1 && argv[1][0] ? argv[1] : std::string(getenv("HOME")) + "/dsgb10-data/attntests";
   std::string only = argc > 2 ? argv[2] : "";
   auto want = [&](const char* s) { return only.empty() || only == s; };
+  attn::o_fp8_flag() = 0;  // the truths and gen_attn.py's cases are the bf16 o; test_o_fp8 checks the 1214 round trip
+  if (want("attn") || want("ofp8")) {
+    test_o_fp8(16, 4096, 512);
+    test_o_fp8(5, 300, 128);
+    test_o_fp8(64, 200, 0);
+  }
   if (want("attn")) {
     test_attn_synth(300, 4096, 512, 112);
     test_attn_synth(1024, 65536, 512, 116);

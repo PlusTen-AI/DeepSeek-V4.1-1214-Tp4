@@ -22,6 +22,13 @@
 #include "model/ops.h"
 
 namespace model {
+
+// 1214's wo_a input (model.py:787): o on the e4m3 grid (attn::o_fp8(), DSGB10_O_FP8) and, with it, the W8A8 wo_a
+// kernels (dsk::woa8_bits(), DSGB10_WOA8): decode steps (gemv_woa8 / gemm_woa8_p on the wide path) and prefill chunks
+// (gemm_woa8_p). Without o_fp8 both stay on the bf16 kernels.
+inline bool woa8_dec() { return attn::o_fp8() && (dsk::woa8_bits() & 1); }
+inline bool woa8_pf() { return attn::o_fp8() && (dsk::woa8_bits() & 2); }
+
 namespace detail {
 
 using bf16 = __nv_bfloat16;
@@ -150,6 +157,7 @@ struct Model::Impl {
   float *pm[2], *a_pre, *a_post, *a_comb, *f_post, *f_comb, *hc_chunks, *amix;
   float *ckvf, *cscf, *wproj, *gl, *rwts, *ymoe, *logits, *lgath, *po, *pml;
   uint8_t *yq, *ys, *oq, *os, *pack;
+  uint8_t *aq = nullptr, *as = nullptr;  // W8A8 wo_a (dsk::woa8_bits() bit 0): o's e4m3 bytes [R][kQ], scales [R][kQ / 32]
   uint32_t* dense_scratch;  // index_dense's counters and histograms (zero between launches)
   uint16_t *keys, *bkeys, *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;

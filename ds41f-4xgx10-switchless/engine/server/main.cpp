@@ -540,7 +540,8 @@ uint64_t run_id(const Args& a) {
   for (const char* k : {"DSGB10_OEA", "DSGB10_OEA_SOLO", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
                         "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_GQ", "DSGB10_R16_EXACT", "DSGB10_TF_SOLO",
                         "DSGB10_TF_SESSROWS", "DSGB10_WIDE", "DSGB10_COPY", "DSGB10_FUSED16", "DSGB10_PF_RSB",
-                        "DSGB10_PF_TUNE", "DSGB10_RING_DIRECT", "DSGB10_RING_RSBAL", "DSGB10_REUSE_EXACT"}) {
+                        "DSGB10_PF_TUNE", "DSGB10_RING_DIRECT", "DSGB10_RING_RSBAL", "DSGB10_REUSE_EXACT", "DSGB10_O_FP8",
+                        "DSGB10_WOA8"}) {
     const char* v = std::getenv(k);
     const char set = v != nullptr;
     h = keepfile::fnv(k, std::strlen(k), h);

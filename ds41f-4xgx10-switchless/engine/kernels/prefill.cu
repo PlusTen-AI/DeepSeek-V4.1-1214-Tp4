@@ -603,6 +603,160 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm16(G16Args a) 
   }
 }
 
+// W8A8 wo_a (gemm_woa8_p): 1214 quantises wo_a's input (model.py:787, act_quant(o, 32, ue8m0)), so wo_a is an
+// e4m3 x e4m3 product. A (bf16 o, already on the e4m3 grid when attn::o_fp8()) is act_quant'ed per 32 values while a
+// K-stage loads (quant8: o's own bytes again, or twice the values at half the scale when the block's amax rounded
+// down; the same products either way), B is the FP8 weight as stored (L1 tiles, [N/32][K/32] scales), m16n8k32
+// block-scaled MMAs, fp32 sums, then k_gemm16's epilogue: bf16 out and its act_quant into q / qs. Each output's K
+// chain (stage by stage, two MMAs a stage) does not depend on the tile shape or M: any chunk split gives the same bits.
+// From mia-ds41-4x (MIT, 2e1ff66, kernels/prefill.cu k_gemm_woa_fp8), with the tile shapes below.
+template <int BM, int BN, int WM, int WN, int STAGES>
+__global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_woa8(G16Args a) {
+  constexpr int NWM = BM / WM, NWN = BN / WN, NTH = NWM * NWN * 32;
+  constexpr int MI = WM / 16, NI = WN / 8;
+  constexpr int SA = BM * 64, SB = BN * 64, SSA = BM * 2, STG = SA + SB + SSA;
+  constexpr int BCH = BN * 4 / NTH;
+  static_assert(NI % 2 == 0 && BCH * NTH == BN * 4 && (BM * 8) % NTH == 0 && STG % 16 == 0, "woa8 tile shape");
+  extern __shared__ __align__(128) uint8_t smem[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int wm = warp % NWM, wn = warp / NWM;
+  const int M = a.M, K = a.K, KT = K / 64, KB = K / 32;
+  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+  const int grp = n0 / a.group_rows;
+
+  const uint8_t* bsrc[BCH];
+  uint32_t bdst[BCH];
+#pragma unroll
+  for (int j = 0; j < BCH; ++j) {
+    const int i = tid + j * NTH, r = i >> 2, c = i & 3, n = n0 + r;
+    bsrc[j] = a.W + (size_t)(n >> 3) * KT * 512 + (n & 7) * 64 + 16 * c;
+    bdst[j] = SA + r * 64 + 16 * (c ^ ((r >> 1) & 3));
+  }
+  const uint16_t* sfb_p[NI];  // the two 32-blocks' scale bytes of a K-stage, per 8 columns (one 32-row block)
+#pragma unroll
+  for (int ni = 0; ni < NI; ++ni) {
+    const int n = n0 + wn * WN + ni * 8;
+    sfb_p[ni] = reinterpret_cast<const uint16_t*>(a.S + (size_t)(n >> 5) * KB);
+  }
+  uint32_t sfb_n[NI];
+  auto load_sfb = [&](int kt) {
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) sfb_n[ni] = __ldg(sfb_p[ni] + kt);
+  };
+  const uint32_t s_base = smem_addr(smem);
+  auto load_b = [&](int kt, int buf) {
+    const uint32_t s0 = s_base + buf * STG;
+#pragma unroll
+    for (int j = 0; j < BCH; ++j) cp_async16(s0 + bdst[j], bsrc[j] + (size_t)kt * 512, true);
+  };
+  auto quant_a = [&](int kt, int buf) {  // 8 values a thread, 4 threads a 32-block (quant8)
+    uint8_t* smA = smem + buf * STG;
+    uint8_t* smSA = smA + SA + SB;
+    constexpr int APASS = (BM * 8) / NTH;
+#pragma unroll
+    for (int j = 0; j < APASS; ++j) {
+      const int i = tid + j * NTH, r = i >> 3, v = i & 7;
+      const int row = min(m0 + r, M - 1);
+      const uint4 u = __ldg(reinterpret_cast<const uint4*>(a.x + (size_t)row * a.lda + (size_t)grp * K + kt * 64 + v * 8));
+      float f[8];
+      bf16x8(u, f);
+      uint32_t e;
+      const uint2 qv = quant8(f, e);
+      const int c16 = v >> 1, sw = c16 ^ ((r >> 1) & 3);
+      *reinterpret_cast<uint2*>(smA + r * 64 + sw * 16 + (v & 1) * 8) = qv;
+      if ((v & 3) == 0) smSA[r * 2 + (v >> 2)] = (uint8_t)e;
+    }
+  };
+
+  float acc[MI][NI][4];
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
+
+  pdl_launch_dependents();
+  pdl_wait();
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (s < KT) load_b(s, s);
+    cp_async_commit();
+    if (s < KT) quant_a(s, s);
+  }
+  load_sfb(0);
+  for (int kt = 0; kt < KT; ++kt) {
+    uint32_t sfb[2][NI];
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) sfb[0][ni] = sfb_n[ni] & 0xFFu, sfb[1][ni] = (sfb_n[ni] >> 8) & 0xFFu;
+    if (kt + 1 < KT) load_sfb(kt + 1);
+    cp_async_wait<STAGES - 2>();
+    __syncthreads();
+    const int nk = kt + STAGES - 1;
+    if (nk < KT) load_b(nk, nk % STAGES);
+    cp_async_commit();
+    const uint32_t sa0 = s_base + (kt % STAGES) * STG, sb0 = sa0 + SA;
+    const uint8_t* smSA = smem + (kt % STAGES) * STG + SA + SB;
+#pragma unroll
+    for (int kb = 0; kb < 2; ++kb) {
+      uint32_t af[MI][4], bfr[NI][2], sfa[MI];
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        const int r = wm * WM + mi * 16 + (lane & 7) + 8 * ((lane >> 3) & 1), c = 2 * kb + (lane >> 4);
+        ldsm4(sa0 + r * 64 + 16 * (c ^ ((r >> 1) & 3)), af[mi][0], af[mi][1], af[mi][2], af[mi][3]);
+        sfa[mi] = smSA[(wm * WM + mi * 16 + g + 8 * (lane & 1)) * 2 + kb];
+      }
+#pragma unroll
+      for (int nj = 0; nj < NI / 2; ++nj) {
+        const int r = wn * WN + nj * 16 + (lane & 7) + 8 * (lane >> 4), c = 2 * kb + ((lane >> 3) & 1);
+        ldsm4(sb0 + r * 64 + 16 * (c ^ ((r >> 1) & 3)), bfr[2 * nj][0], bfr[2 * nj][1], bfr[2 * nj + 1][0],
+              bfr[2 * nj + 1][1]);
+      }
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+          mma_e4m3_e4m3(acc[mi][ni], af[mi][0], af[mi][1], af[mi][2], af[mi][3], bfr[ni][0], bfr[ni][1], sfa[mi],
+                        sfb[kb][ni]);
+    }
+    if (nk < KT) quant_a(nk, nk % STAGES);
+  }
+  cp_async_wait<0>();
+  __syncthreads();
+
+  constexpr int LDC = BN + 8;
+  __nv_bfloat16* sC = reinterpret_cast<__nv_bfloat16*>(smem);
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+      const int r = wm * WM + mi * 16 + g, c = wn * WN + ni * 8 + 2 * t;
+      *reinterpret_cast<uint32_t*>(&sC[r * LDC + c]) = pack_bf16x2(acc[mi][ni][0], acc[mi][ni][1]);
+      *reinterpret_cast<uint32_t*>(&sC[(r + 8) * LDC + c]) = pack_bf16x2(acc[mi][ni][2], acc[mi][ni][3]);
+    }
+  __syncthreads();
+  static_assert((BM * (BN / 32)) % (NTH / 4) == 0, "woa8 epilogue passes");
+  for (int u0 = 0; u0 < BM * (BN / 32); u0 += NTH / 4) {
+    const int u = u0 + tid / 4, r = u / (BN / 32), jb = u % (BN / 32), row = m0 + r, c = 32 * jb + 8 * (lane & 3);
+    float v[8];
+    bf16x8(*reinterpret_cast<const uint4*>(&sC[r * LDC + c]), v);
+    uint32_t e;
+    const uint2 qv = quant8(v, e);
+    if (row < M) {
+      *reinterpret_cast<uint2*>(a.q + (size_t)row * a.N + n0 + c) = qv;
+      if ((lane & 3) == 0) a.qs[(size_t)row * (a.N / 32) + n0 / 32 + jb] = (uint8_t)e;
+    }
+  }
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES>
+void launch_woa8(const G16Args& a, cudaStream_t st) {
+  constexpr int NTH = BM / WM * (BN / WN) * 32;
+  if (a.N % BN || a.group_rows % BN) die("gemm_woa8_p: N=%d group_rows=%d, tiles of %d", a.N, a.group_rows, BN);
+  const size_t smem = std::max<size_t>((size_t)STAGES * (BM * 64 + BN * 64 + BM * 2), (size_t)BM * (BN + 8) * 2);
+  static bool attr = false;
+  if (!attr) set_smem(k_gemm_woa8<BM, BN, WM, WN, STAGES>, smem), attr = true;
+  launch_pdl(k_gemm_woa8<BM, BN, WM, WN, STAGES>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true, a);
+}
+
 template <int BM, int BN, int WM, int WN, int STAGES, bool WIDEN>
 void launch_gemm16(const G16Args& a, cudaStream_t st) {
   constexpr int NTH = BM / WM * (BN / WN) * 32;
@@ -1587,6 +1741,18 @@ void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* 
   else if (t256 && N / 256 * mtiles >= 96) launch_gemm16<128, 256, 64, 64, 3, true>(a, st);
   else if (N / 128 * mtiles >= 96) launch_gemm16<128, 128, 64, 32, 3, true>(a, st);
   else launch_gemm16<64, 64, 32, 32, 4, true>(a, st);
+}
+
+void gemm_woa8_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
+                 uint8_t* q, uint8_t* qs, cudaStream_t st) {
+  if (M < 1 || K % 64 || N % 64 || group_rows % 64 || !q || !qs) die("gemm_woa8_p: M=%d N=%d K=%d", M, N, K);
+  G16Args a{x, K * (N / group_rows), M, K, W, S, N, group_rows, nullptr, nullptr, q, qs};
+  // as gemm_woa_p: 128x256 tiles while they make two waves or more, smaller ones for short chunks (the same bits)
+  const int mtiles = (M + 127) / 128;
+  const bool t256 = N % 256 == 0 && group_rows % 256 == 0, t128 = N % 128 == 0 && group_rows % 128 == 0;
+  if (t256 && N / 256 * mtiles >= 96) launch_woa8<128, 256, 64, 64, 3>(a, st);
+  else if (t128 && N / 128 * mtiles >= 96) launch_woa8<128, 128, 64, 32, 3>(a, st);
+  else launch_woa8<64, 64, 32, 32, 4>(a, st);
 }
 
 void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* y,

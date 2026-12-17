@@ -892,6 +892,7 @@ void test_dspark(const std::string& dir, const std::string& json) {
 
 int main(int argc, char** argv) {
   if (argc < 2) die("usage: attn_tests <case dir> [test...]");
+  attn::o_fp8_flag() = 0;  // gen_attn.py's references are the bf16 o of the earlier model.py (test_pattn checks o_fp8)
   {
     std::ifstream f(std::string(argv[1]) + "/manifest.json");
     std::stringstream ss;

@@ -38,6 +38,23 @@ __device__ __forceinline__ float e4m3_to_f(uint8_t b) {
   return __half2float(__half(h));
 }
 
+// 1214 model.py:787 (and the DSpark block's :1073): act_quant(o, 32, "ue8m0", inplace=True) before wo_a, the
+// tilelang act_quant_kernel with round_scale and inplace: per 32 values of a row, s = 2^ceil(log2(max(amax, 1e-4)
+// / 448)) and x -> bf16(fp32(e4m3(clamp(x / s, +-448))) * s). o_scale_byte gives s as its ue8m0 byte (the bits
+// of kernels/common.cuh act_scale_byte), o_q8 the e4m3 byte (x * 2^-e is x / s exactly: s is a power of two),
+// o_dq8 the value back (an e4m3 value times a power of two from 2^-22 up: exact in fp32 and in bf16).
+__device__ __forceinline__ uint32_t o_scale_byte(float amax) {
+  const uint32_t b = __float_as_uint(__fmul_rn(fmaxf(amax, 1e-4f), 1.0f / 448.0f));
+  return ((b >> 23) & 0xFF) + ((b & 0x7FFFFF) != 0);
+}
+__device__ __forceinline__ uint8_t o_q8(float x, uint32_t e) {
+  const float inv = __uint_as_float((254u - e) << 23);  // 2^(127 - e)
+  return f_to_e4m3(fminf(fmaxf(__fmul_rn(x, inv), -448.0f), 448.0f));
+}
+__device__ __forceinline__ float o_dq8(uint8_t q, uint32_t e) {
+  return __fmul_rn(e4m3_to_f(q), __uint_as_float(e << 23));
+}
+
 // e2m1: decode table and round-to-nearest-even encode of a value already clamped to [-6, 6].
 __device__ __forceinline__ float e2m1_to_f(uint32_t nib) {
   uint32_t c = nib & 7;

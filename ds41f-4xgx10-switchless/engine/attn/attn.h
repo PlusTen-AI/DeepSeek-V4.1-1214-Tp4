@@ -8,6 +8,7 @@
 // a multi-row verify step or a prefill chunk. Everything is asynchronous on the given stream.
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 namespace attn {
@@ -171,9 +172,22 @@ struct WinBounds {
 // the inverse RoPE applied, ready for wo_a. `splits` CTAs share a row's 64-key blocks (decode: 2 window
 // blocks + kmax/64), merged by a second kernel; prefill uses 1. pdl: both are PDL launches (see the decode
 // path). (Merging in the main launch, by each row's last CTA, measured slower: one CTA reads every split.)
+// o_fp8() (DSGB10_O_FP8, default 1): out holds o after 1214 model.py's act_quant(o, 32, ue8m0, inplace) (:787,
+// the DSpark block's :1073), the official numerics: every 32 values of a head's 512 an e4m3 value times their
+// power-of-two scale (attn_common.cuh o_q8). 0: the bf16 o of the earlier releases' model.py (more precise
+// than 1214's). With oq / os given (o_fp8() only) also those e4m3 bytes [rows][16][512] and scale bytes
+// [rows][16 * 16] (one per 32), the input of the W8A8 wo_a (dsk::gemv_woa8).
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl = false);
+                 AttnScratch scratch, cudaStream_t s, bool pdl = false, uint8_t* oq = nullptr, uint8_t* os = nullptr);
+inline int& o_fp8_flag() {  // tests may set it (kernels/tests/test_pattn.cu)
+  static int on = [] {
+    const char* v = std::getenv("DSGB10_O_FP8");
+    return !v || std::atoi(v) != 0 ? 1 : 0;
+  }();
+  return on;
+}
+inline bool o_fp8() { return o_fp8_flag() != 0; }
 
 // ---- mHC ----------------------------------------------------------------------------------------
 // The residual stream is x [rows][4][5120] bf16 (kHcDim = 20480 flattened). A sublayer's mixes are

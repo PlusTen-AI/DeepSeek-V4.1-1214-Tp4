@@ -21,7 +21,29 @@ struct Segs {
   Fp8Seg s[kMaxSegs];
   int row0[kMaxSegs + 1];  // prefix sums of N
   int n;
+  // WOA (gemv_woa8, the W8A8 wo_a): one segment, block-diagonal over groups of grp rows, a CTA's rows in one
+  // group g reading xq[:, gK:(g+1)K] of rows ldx bytes long (xs: ldx / 32); with q / qs the outputs' act_quant
+  // (wo_b's input) instead of y, as gemv_woa writes it
+  int ldx = 0, grp = 0;
+  uint8_t* q = nullptr;
+  uint8_t* qs = nullptr;
 };
+
+// The WOA epilogue: the split-K sums of red [wk][RB][rows_cta] in slice order, rounded to bf16, then act_quant per 32
+// outputs (gemv16.cu's kWOA epilogue, the same bits): one warp per (row, 32 outputs).
+__device__ __forceinline__ void woa_quant_out(const float* red, int RB, int M, int rows_cta, int wk, int N, int n_cta,
+                                              uint8_t* q, uint8_t* qs, int row_base) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nblk = rows_cta / 32;
+  for (int pr = warp; pr < M * nblk; pr += blockDim.x >> 5) {
+    const int m = pr / nblk, r = 32 * (pr % nblk) + lane;
+    float v = 0.f;
+    for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + r];
+    const float vf = __bfloat162float(__float2bfloat16_rn(v));
+    const uint32_t e = act_scale_byte(warp_max(fabsf(vf)));
+    q[(size_t)(row_base + m) * N + n_cta + r] = (uint8_t)quant_e4m3(vf, e);
+    if (lane == 0) qs[(size_t)(row_base + m) * (N / 32) + (n_cta + r) / 32] = (uint8_t)e;
+  }
+}
 
 // Activations and their scales are read through L1 (they are tiny and every warp reuses them);
 // weights stream past L1. Shared memory holds the cross-warp (split-K) partial sums and, with NORM,
@@ -29,7 +51,7 @@ struct Segs {
 // RB: the rows it is built for, 8 (k_gemv_fp8) or 16 (k_gemv_fp8_r16: rows 8..15 in the MMAs' upper
 // half, lane group g has rows g and g + 8, the odd lanes give row g + 8's scales; the same weight loads
 // and MMAs, the activations of half a batch of steps at a time).
-template <int MT, bool TILED, bool NORM, int RB>
+template <int MT, bool TILED, bool NORM, int RB, bool WOA = false>
 __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, int M,
                                               const Segs& segs, int K, int wn, int wk, NormIn nin) {
   extern __shared__ float red[];  // [wk][RB][rows_cta] (>= 256 + RB); NORM: then q [M][K + 32], s [M][K/32]
@@ -66,15 +88,18 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
   }
   const int off = 16 * (t & 1) + 8 * (t >> 1);
   const bool arow_live = g < M, arow_live2 = kHi && g + 8 < M;
-  const int red_n = max(wk * RB * rows_cta, 256 + RB), ldq = NORM ? K + 32 : K;  // +32: no bank conflicts
+  static_assert(!(WOA && NORM), "WOA: a plain FP8 input");
+  // +32: no bank conflicts; WOA: the input's rows are ldx bytes, the CTA's group at column xoff
+  const int red_n = max(wk * RB * rows_cta, 256 + RB), ldq = NORM ? K + 32 : WOA ? segs.ldx : K;
+  const int ldqs = WOA ? segs.ldx / 32 : KB, xoff = WOA ? (n_cta / segs.grp) * K : 0;
   uint8_t* sq = reinterpret_cast<uint8_t*>(red + red_n);
   uint8_t* ss = sq + (size_t)M * ldq;
-  const uint8_t* arow = (NORM ? sq : xq) + (size_t)(arow_live ? g : 0) * ldq + off;
-  const uint8_t* srowa = (NORM ? ss : xs) + (size_t)(arow_live ? g : 0) * KB;
+  const uint8_t* arow = (NORM ? sq : xq) + (size_t)(arow_live ? g : 0) * ldq + xoff + off;
+  const uint8_t* srowa = (NORM ? ss : xs) + (size_t)(arow_live ? g : 0) * ldqs + xoff / 32;
   const bool odd = lane & 1, lo = t < 2;
   // kHi: row g + 8, and the scale row this lane gives the MMA (row g + 8 for odd lanes)
-  const uint8_t* arow2 = (NORM ? sq : xq) + (size_t)(arow_live2 ? g + 8 : 0) * ldq + off;
-  const uint8_t* srowm = odd ? (NORM ? ss : xs) + (size_t)(arow_live2 ? g + 8 : 0) * KB : srowa;
+  const uint8_t* arow2 = (NORM ? sq : xq) + (size_t)(arow_live2 ? g + 8 : 0) * ldq + xoff + off;
+  const uint8_t* srowm = odd ? (NORM ? ss : xs) + (size_t)(arow_live2 ? g + 8 : 0) * ldqs + xoff / 32 : srowa;
   const bool slive = odd ? arow_live2 : arow_live;
 
   // Software pipeline: the weights of the next batch are in flight while this one computes. The
@@ -200,6 +225,9 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
     }
   }
   __syncthreads();
+  if constexpr (WOA) {
+    if (segs.q) return woa_quant_out(red, RB, M, rows_cta, wk, N, n_cta, segs.q, segs.qs, 0);
+  }
   __nv_bfloat16* __restrict__ y = segs.s[si].y;
   for (int idx = threadIdx.x; idx < M * rows_cta; idx += blockDim.x) {
     int m = idx / rows_cta, r = idx - m * rows_cta;
@@ -210,23 +238,23 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
   }
 }
 
-template <int MT, bool TILED, bool NORM>
+template <int MT, bool TILED, bool NORM, bool WOA = false>
 __global__ void __launch_bounds__(512) k_gemv_fp8(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                    int M, Segs segs, int K, int wn, int wk, NormIn nin) {
-  gemv_fp8_body<MT, TILED, NORM, kLowRows>(xq, xs, M, segs, K, wn, wk, nin);
+  gemv_fp8_body<MT, TILED, NORM, kLowRows, WOA>(xq, xs, M, segs, K, wn, wk, nin);
 }
 
 // 9..16 rows, one tile per warp. (512, 1): up to 128 registers.
-template <bool TILED, bool NORM>
+template <bool TILED, bool NORM, bool WOA = false>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_r16(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                           int M, Segs segs, int K, int wn, int wk, NormIn nin) {
-  gemv_fp8_body<1, TILED, NORM, kMaxRows>(xq, xs, M, segs, K, wn, wk, nin);
+  gemv_fp8_body<1, TILED, NORM, kMaxRows, WOA>(xq, xs, M, segs, K, wn, wk, nin);
 }
 
-template <int MT, bool TILED, bool NORM, int RB>
+template <int MT, bool TILED, bool NORM, int RB, bool WOA = false>
 constexpr auto gemv_fp8_kernel() {
-  if constexpr (RB == kLowRows) return k_gemv_fp8<MT, TILED, NORM>;
-  else return k_gemv_fp8_r16<TILED, NORM>;
+  if constexpr (RB == kLowRows) return k_gemv_fp8<MT, TILED, NORM, WOA>;
+  else return k_gemv_fp8_r16<TILED, NORM, WOA>;
 }
 
 // exact wide: the row-group GEMV for wide steps (17..64 rows). k_gemv_fp8_r16 (one tile per warp) for G groups of 16
@@ -234,7 +262,7 @@ constexpr auto gemv_fp8_kernel() {
 // run on it. A row keeps the 16-row kernel's arithmetic: its warp's k slice, the MMAs in step order, the fixed-order
 // sum over the slices, one bf16 rounding. So the outputs are those of G calls of at most 16 rows (and of 8-row calls),
 // bit for bit, for 1/G of the weight bytes.
-template <bool TILED, int G, int MT>
+template <bool TILED, int G, int MT, bool WOA = false>
 __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                          int M, Segs segs, int K, int wn, int wk) {
   constexpr int RB = kMaxRows, KUL = MT == 1 ? kU : 2;  // MT tiles of 8 weight rows per warp (the same bits for any MT)
@@ -262,8 +290,10 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
   }
   const int off = 16 * (t & 1) + 8 * (t >> 1);
   const bool odd = lane & 1, lo = t < 2;
-  const uint8_t* xa = xq + (size_t)g * K + off;                 // group 0's row g; row g + 8 at + 8 K, group q at + 16 q K
-  const uint8_t* xsm = xs + (size_t)(odd ? g + 8 : g) * KB;     // the scale row this lane gives the MMA
+  // WOA: rows of ldx bytes (ldx / 32 scales), the CTA's group at column xoff
+  const int ldx = WOA ? segs.ldx : K, ldxs = WOA ? segs.ldx / 32 : KB, xoff = WOA ? (n_cta / segs.grp) * K : 0;
+  const uint8_t* xa = xq + (size_t)g * ldx + xoff + off;                 // group 0's row g; row g + 8 at + 8 ldx, group q at + 16 q ldx
+  const uint8_t* xsm = xs + (size_t)(odd ? g + 8 : g) * ldxs + xoff / 32;  // the scale row this lane gives the MMA
   uint32_t lm = 0, lm2 = 0;                                     // bit q: group q's row g / g + 8 is live
 #pragma unroll
   for (int q = 0; q < G; ++q) {
@@ -294,13 +324,13 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
 #pragma unroll
       for (int q = 0; q < G; ++q) {
         const bool v1 = lm >> q & 1u, v2 = lm2 >> q & 1u, sv = odd ? v2 : v1;
-        const uint8_t* ar = xa + (size_t)q * RB * K + kb * 32;
+        const uint8_t* ar = xa + (size_t)q * RB * ldx + kb * 32;
         a0[q] = a1[q] = d0[q] = d1[q] = make_uint2(0, 0);
         if (v1) a0[q] = __ldg(reinterpret_cast<const uint2*>(ar)), a1[q] = __ldg(reinterpret_cast<const uint2*>(ar + 32));
         if (v2)
-          d0[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K)),
-          d1[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * K + 32));
-        const uint8_t* sr = xsm + (size_t)q * RB * KB + kb;
+          d0[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * ldx)),
+          d1[q] = __ldg(reinterpret_cast<const uint2*>(ar + (size_t)8 * ldx + 32));
+        const uint8_t* sr = xsm + (size_t)q * RB * ldxs + kb;
         f0[q] = sv ? __ldg(sr) : 127u, f1[q] = sv ? __ldg(sr + 1) : 127u;
       }
 #pragma unroll
@@ -341,25 +371,29 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
       red[(wi_k * RB + g + 8) * rows_cta + r + 1] = c[q][i][3];
     }
     __syncthreads();
-    for (int idx = threadIdx.x; idx < mq * rows_cta; idx += blockDim.x) {
-      const int m = idx / rows_cta, rr = idx - m * rows_cta;
-      if (n_cta + rr >= N) continue;
-      float v = 0.f;
-      for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + rr];
-      y[(size_t)(RB * q + m) * N + n_cta + rr] = __float2bfloat16_rn(v);
+    if (WOA && segs.q) {
+      woa_quant_out(red, RB, mq, rows_cta, wk, N, n_cta, segs.q, segs.qs, RB * q);
+    } else {
+      for (int idx = threadIdx.x; idx < mq * rows_cta; idx += blockDim.x) {
+        const int m = idx / rows_cta, rr = idx - m * rows_cta;
+        if (n_cta + rr >= N) continue;
+        float v = 0.f;
+        for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + rr];
+        y[(size_t)(RB * q + m) * N + n_cta + rr] = __float2bfloat16_rn(v);
+      }
     }
     __syncthreads();
   }
 }
 
-template <bool TILED, int G, int MT>
+template <bool TILED, int G, int MT, bool WOA = false>
 void launch_fp8_rg(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, cudaStream_t st) {
   const int rows_cta = cfg.wn * 8 * MT;
   for (int i = 0; i < segs.n; ++i)
     if (segs.s[i].N % rows_cta) die("gemv_fp8 (groups): segment %d has N=%d, not a multiple of %d", i, segs.s[i].N, rows_cta);
   const size_t smem = (size_t)std::max(cfg.wk * kMaxRows * rows_cta, 256 + kMaxRows) * sizeof(float);
-  launch_pdl(k_gemv_fp8_rg<TILED, G, MT>, dim3(segs.row0[segs.n] / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl,
-             xq, xs, M, segs, K, cfg.wn, cfg.wk);
+  launch_pdl(k_gemv_fp8_rg<TILED, G, MT, WOA>, dim3(segs.row0[segs.n] / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st,
+             cfg.pdl, xq, xs, M, segs, K, cfg.wn, cfg.wk);
 }
 
 // Persistent version: k_gemv_fp8's arithmetic for mt = wn = 1 (tiles of 8 weight rows, wk warps along
@@ -547,7 +581,7 @@ __global__ void __launch_bounds__(256) k_gemv_fp8_cc(const uint8_t* __restrict__
     }
 }
 
-template <int MT, bool TILED, bool NORM, int RB = kLowRows>
+template <int MT, bool TILED, bool NORM, int RB = kLowRows, bool WOA = false>
 void launch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, GemvCfg cfg, const NormIn& nin,
                 cudaStream_t st) {
   const int rows_cta = cfg.wn * 8 * MT;
@@ -563,8 +597,8 @@ void launch_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, i
     attr = true;
   }
   dim3 grid(segs.row0[segs.n] / rows_cta), block(32 * cfg.wn * cfg.wk);
-  launch_pdl(gemv_fp8_kernel<MT, TILED, NORM, RB>(), grid, block, smem, st, cfg.pdl, xq, xs, M, segs, K, cfg.wn, cfg.wk,
-             nin);
+  launch_pdl(gemv_fp8_kernel<MT, TILED, NORM, RB, WOA>(), grid, block, smem, st, cfg.pdl, xq, xs, M, segs, K, cfg.wn,
+             cfg.wk, nin);
 }
 
 int sm_count() {
@@ -716,6 +750,53 @@ void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* se
     case 17: launch_fp8_rg<false, 4, 2>(xq, xs, M, segs, K, cfg, st); break;
     case 18: launch_fp8_rg<true, 4, 1>(xq, xs, M, segs, K, cfg, st); break;
     case 19: launch_fp8_rg<true, 4, 2>(xq, xs, M, segs, K, cfg, st); break;
+  }
+}
+
+namespace {
+Segs woa_segs(const uint8_t* W, const uint8_t* S, int N, int K, int group_rows, uint8_t* q, uint8_t* qs, GemvCfg cfg,
+              int mt, const char* what) {
+  const int rows_cta = cfg.wn * 8 * mt;
+  if (!q || !qs || K % 64 || N % group_rows || group_rows % rows_cta || rows_cta % 32 || cfg.wn * cfg.wk > 16)
+    die("%s: N=%d K=%d group_rows=%d, %d rows a CTA (a multiple of 32 dividing group_rows; q and qs given)", what, N, K,
+        group_rows, rows_cta);
+  Segs segs{};
+  segs.n = 1;
+  segs.row0[0] = 0, segs.row0[1] = N;
+  segs.s[0] = Fp8Seg{W, S, nullptr, N};
+  segs.ldx = K * (N / group_rows), segs.grp = group_rows, segs.q = q, segs.qs = qs;
+  return segs;
+}
+}  // namespace
+
+void gemv_woa8(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+               int group_rows, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs) {
+  if (M < 1 || M > kMaxRows) die("gemv_woa8: M=%d", M);
+  if (M > kLowRows) {  // 9..16 rows: one tile per warp, as gemv_fp8
+    const Segs segs = woa_segs(W, S, N, K, group_rows, q, qs, cfg, 1, "gemv_woa8");
+    return launch_fp8<1, true, false, kMaxRows, true>(xq, xs, M, segs, K, cfg, NormIn{}, st);
+  }
+  const Segs segs = woa_segs(W, S, N, K, group_rows, q, qs, cfg, cfg.mt, "gemv_woa8");
+  switch (cfg.mt) {
+    case 1: launch_fp8<1, true, false, kLowRows, true>(xq, xs, M, segs, K, cfg, NormIn{}, st); break;
+    case 2: launch_fp8<2, true, false, kLowRows, true>(xq, xs, M, segs, K, cfg, NormIn{}, st); break;
+    case 4: launch_fp8<4, true, false, kLowRows, true>(xq, xs, M, segs, K, cfg, NormIn{}, st); break;
+    default: die("gemv_woa8: mt=%d", cfg.mt);
+  }
+}
+
+void gemv_woa8_rows(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+                    int group_rows, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs) {
+  if (M <= kMaxRows) return gemv_woa8(xq, xs, M, W, S, N, K, group_rows, cfg, st, q, qs);
+  if (M > 4 * kMaxRows || (cfg.mt != 1 && cfg.mt != 2)) die("gemv_woa8_rows: M=%d mt=%d", M, cfg.mt);
+  const Segs segs = woa_segs(W, S, N, K, group_rows, q, qs, cfg, cfg.mt, "gemv_woa8_rows");
+  switch ((M + kMaxRows - 1) / kMaxRows * 2 + (cfg.mt == 2)) {
+    case 4: launch_fp8_rg<true, 2, 1, true>(xq, xs, M, segs, K, cfg, st); break;
+    case 5: launch_fp8_rg<true, 2, 2, true>(xq, xs, M, segs, K, cfg, st); break;
+    case 6: launch_fp8_rg<true, 3, 1, true>(xq, xs, M, segs, K, cfg, st); break;
+    case 7: launch_fp8_rg<true, 3, 2, true>(xq, xs, M, segs, K, cfg, st); break;
+    case 8: launch_fp8_rg<true, 4, 1, true>(xq, xs, M, segs, K, cfg, st); break;
+    case 9: launch_fp8_rg<true, 4, 2, true>(xq, xs, M, segs, K, cfg, st); break;
   }
 }
 

@@ -292,6 +292,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   ys = dalloc<uint8_t>((size_t)R * kDim / 32);
   oq = dalloc<uint8_t>((size_t)R * kOPart);
   os = dalloc<uint8_t>((size_t)R * kOPart / 32);
+  if (woa8_dec()) {
+    aq = dalloc<uint8_t>((size_t)R * kQ);
+    as = dalloc<uint8_t>((size_t)R * kQ / 32);
+  }
   pack = dalloc<uint8_t>(ops::attn_pack_bytes(R, 2));
   // the index scans' key buffers: one group of kDecodeRows rows (wide64 steps run the indexer in groups)
   keys = dalloc<uint16_t>((size_t)kDecodeRows * kstride);
@@ -828,12 +832,15 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
+  // o after 1214's act_quant (attn::o_fp8()); with the W8A8 wo_a also its e4m3 bytes and scales (aq / as)
+  const bool w8 = woa8_dec();
   attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), 2 + kmax / 64,
-                    attn::AttnScratch{po, pml, kMaxSplits}, st, true);
+                    attn::AttnScratch{po, pml, kMaxSplits}, st, true, w8 ? aq : nullptr, w8 ? as : nullptr);
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
   if ((wx & 66) == 66) {  // exact wide: wo_a and wo_b with the 16-row kernels' sums, one read of the weights
-    dsk::gemv_woa_rows(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, st, oq, os);
+    if (w8) dsk::gemv_woa8_rows(aq, as, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, cwoa, st, oq, os);
+    else dsk::gemv_woa_rows(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, st, oq, os);
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::GemvCfg cb = c8;
     cb.mt = wide_mt();
@@ -843,18 +850,24 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     const int kDecodeRows = wide ? model::kDecodeRows : dsk::kLowRows;  // the group
     for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
       const int m = std::min(kDecodeRows, R - r0);
-      dsk::gemv_woa(o + r0 * ostride, m, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st,
-                    oq + (size_t)r0 * kOPart, os + (size_t)r0 * (kOPart / 32));
+      if (w8)
+        dsk::gemv_woa8(aq + r0 * ostride, as + r0 * (ostride / 32), m, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, cwoa,
+                       st, oq + (size_t)r0 * kOPart, os + (size_t)r0 * (kOPart / 32));
+      else
+        dsk::gemv_woa(o + r0 * ostride, m, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st,
+                      oq + (size_t)r0 * kOPart, os + (size_t)r0 * (kOPart / 32));
     }
     for (int r0 = 0; r0 < R; r0 += kDecodeRows)
       dsk::gemv_fp8(oq + (size_t)r0 * kOPart, os + (size_t)r0 * (kOPart / 32), std::min(kDecodeRows, R - r0), w.wob, w.sob,
                     kDim, kOPart, part + (size_t)r0 * kDim, c8, st);
   } else if (wide) {
-    dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
+    if (w8) dsk::gemm_woa8_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oq, os, st);
+    else dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
   } else {
-    dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
+    if (w8) dsk::gemv_woa8(aq, as, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, cwoa, st, oq, os);
+    else dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
     dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
   }
   l2pf(4, L, R);

@@ -20,6 +20,10 @@ target_link_libraries(test_kernels dsk_kernels)
 add_executable(bench_kernels tests/bench_kernels.cu)
 target_link_libraries(bench_kernels dsk_kernels)
 
+# the W8A8 wo_a (1214's act_quant'ed o): row invariance and accuracy against the bf16 kernels and fp64
+add_executable(test_woa8 tests/test_woa8.cu)
+target_link_libraries(test_woa8 dsk_kernels)
+
 # the prefill attention side (M5, part 2), checked against engine/attn's kernels and reference cases
 add_executable(test_pattn tests/test_pattn.cu)
 target_link_libraries(test_pattn dsk_kernels dsattn)

@@ -69,6 +69,7 @@ struct PArgs {
   const float* sink;
   float scale;
   uint16_t* out;
+  int ofp8;  // attn::o_fp8(): out after the reference's act_quant (1214 model.py:787)
 };
 
 // block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from win_lo on), else topk
@@ -427,6 +428,18 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
           wv[4 + i] = finish_pair(__fdiv_rn(o[2 * i][2 * hh + 1], dd), __fdiv_rn(o[2 * i + 1][2 * hh + 1], dd),
                                   dbase + 8 + 2 * i, tb);
         }
+        if (a.ofp8) {  // the lane's 16 values and lane t ^ 1's are one 32-block (dims 64w + 32(t >> 1) ..)
+          float m = 0.f;
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            m = fmaxf(m, fmaxf(fabsf(attn::bf2f(wv[i] & 0xFFFFu)), fabsf(attn::bf2f(wv[i] >> 16))));
+          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+          const uint32_t e = attn::o_scale_byte(m);
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            wv[i] = pack_bf16(attn::o_dq8(attn::o_q8(attn::bf2f(wv[i] & 0xFFFFu), e), e),
+                              attn::o_dq8(attn::o_q8(attn::bf2f(wv[i] >> 16), e), e));
+        }
         uint4* dst = reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
         dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
         dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
@@ -463,6 +476,7 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
+  a.ofp8 = attn::o_fp8();
   attn_p_kernel<<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }

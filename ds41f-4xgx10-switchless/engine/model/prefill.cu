@@ -491,7 +491,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   // the comm stream while this rank's own slice computes. The bf16 partials, added in rank order, are
   // the sums a reduce-scatter of every row's partials gives, for a fifth of its traffic. Then the
   // boundary on this rank's rows: mid and the FFN's input
-  dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+  if (woa8_pf()) dsk::gemm_woa8_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, p.oq, p.os, st);
+  else dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
   cs_after(p, st, 0);
   const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
                               {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};

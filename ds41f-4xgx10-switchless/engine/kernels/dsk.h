@@ -162,6 +162,28 @@ void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, fl
 void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
               __nv_bfloat16* y, GemvCfg cfg, bool cuda_cores, cudaStream_t st, uint8_t* q = nullptr,
               uint8_t* qs = nullptr);
+// W8A8 wo_a (1214's numerics: its input o is act_quant'ed, model.py:787, so o arrives as e4m3 + ue8m0 from
+// attn::sparse_attn's oq / os): gemv_fp8's block-scaled e4m3 x e4m3 MMAs on the FP8 weights as stored, block-
+// diagonal as gemv_woa (rows [g*group_rows, (g+1)*group_rows) read xq[:, g*K:(g+1)*K], xq [M][N/group_rows*K],
+// xs [M][N/group_rows*K/32]), out act_quant(bf16(y)) into q / qs as gemv_woa's. The products are gemv_woa's on the
+// same o (both exact in fp32), the sums in gemv_fp8's order. Tiled weights; cfg.mt * cfg.wn * 8 a multiple of 32
+// that divides group_rows (cwoa); the 9..16-row kernel and gemv_woa8_rows (M <= 64: G groups of 16 rows, one read
+// of the weights) give every row the bits of an 8-row call with the same wk.
+void gemv_woa8(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+               int group_rows, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs);
+void gemv_woa8_rows(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+                    int group_rows, GemvCfg cfg, cudaStream_t st, uint8_t* q, uint8_t* qs);
+// DSGB10_WOA8 (bits; default 3 = both): bit 0 the decode steps' wo_a through gemv_woa8 / gemm_woa8_p, bit 1 the
+// prefill chunks' through gemm_woa8_p. Only with attn::o_fp8() (the W8A8 kernels need o on the e4m3 grid; without it
+// they would quantise o where the bf16 path does not).
+inline int woa8_bits() {
+  static const int b = [] {
+    const char* v = std::getenv("DSGB10_WOA8");
+    return v ? std::atoi(v) & 3 : 3;
+  }();
+  return b;
+}
+
 // exact wide steps (docs/copy.md): the row-group kernels of an exact wide step. M <= 64 rows; the weights are read once
 // for every group of 16 rows and each row's outputs are those of a call of at most 16 rows (so of an 8-row call), bit
 // for bit. M <= 16: that call. gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
@@ -304,6 +326,11 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 // act_quant(y) into q/qs. N and group_rows multiples of 128.
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
+// W8A8 wo_a for chunks (woa8_bits() below): x (bf16 o on the e4m3 grid, attn::o_fp8()) act_quant'ed per 32 as each
+// K-stage loads, e4m3 x e4m3 block-scaled MMAs on the FP8 weights as stored, out act_quant(bf16(y)) into q / qs.
+// Same layouts as gemm_woa_p; N and group_rows multiples of 64. Any M, any tile shape: the same bits per row.
+void gemm_woa8_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
+                 uint8_t* q, uint8_t* qs, cudaStream_t st);
 
 // wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
 // up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.
