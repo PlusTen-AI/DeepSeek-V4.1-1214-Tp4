@@ -300,7 +300,8 @@ void test_o_fp8(int R, int ctx, int kmax) {
     attn::sparse_attn(q.p, pos.p, {}, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, o1.p, splits,
                       attn::AttnScratch{po.p, pml.p, 16}, 0, false, oq.p, os.p);
     CUDA_CHECK(cudaDeviceSynchronize());
-    auto h0 = o0.host(), h1 = o1.host(), hq = oq.host(), hs = os.host();
+    auto h0 = o0.host(), h1 = o1.host();
+    auto hq = oq.host(), hs = os.host();
     h_o_fp8(h0.data(), want.data(), wq.data(), ws.data(), n);
     char nm[128];
     std::snprintf(nm, sizeof nm, "%s decode splits=%d", name, splits);
