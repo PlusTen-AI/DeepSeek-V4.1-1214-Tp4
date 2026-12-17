@@ -156,7 +156,9 @@ uint64_t run_rows(model::Model& m, const Cmd& c);
 // before it ends with its rows left to the device. Stops act per token: what follows a stop token in
 // its step is dropped.
 // kEndSwitch: inside decode_loop only (copy drafts: the request goes on in the other kind of step)
-enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndSwitch };
+// kEndNumerical: a row of the request's came back with model::ops::kSampNumerical (NaN or inf logits): its token is
+// not emitted nor counted, the request ends there with an error and its session is dropped (serve.cpp)
+enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndSwitch, kEndNumerical };
 struct DecodeEnd {
   int sampled = 0;     // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;         // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now

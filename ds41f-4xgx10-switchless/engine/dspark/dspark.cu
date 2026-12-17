@@ -186,6 +186,7 @@ __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logit
     for (int j = 0; j < 4; ++j)
       if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
     picked[k] = __shfl_sync(0xffffffffu, s, be & 31);
+    if (be == (1 << 30)) ids[k] = k;  // no finite key (a NaN row): a valid expert id, weight 0; never otherwise
   }
   const float sum = __fadd_rn(__fadd_rn(__fadd_rn(picked[0], picked[2]), picked[1]), 1e-20f);
   if (lane < kTopKPad) {
@@ -320,6 +321,7 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
   if (threadIdx.x == 0) {
     for (int i = 1; i < 8; ++i)
       if (better(red[i].v, red[i].id, b.v, b.id)) b = red[i];
+    if (b.id == (1 << 30)) b.id = 0;  // no finite logit on this rank (a NaN row): a valid id (it feeds an embedding)
     cand[j * cs + q] = b;
     *counter = 0;
   }

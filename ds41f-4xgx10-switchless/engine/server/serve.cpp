@@ -500,7 +500,15 @@ struct Flight {
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   double t_done = 0;                 // DSGB10_END_EARLY: when its DONE went out inside its run (0: not yet), and its reason
   uint32_t why_done = 0;
+  const char* err = nullptr;         // fe::kError's text (kEndNumerical: kNumericalFault)
 };
+
+// A row of the request's came back with NaN or inf logits (model::ops::kSampNumerical): the request ends with this
+// error at that row (nothing of the row is sent) and its session is dropped, not kept; the other requests of the step
+// computed their rows alone (no kernel mixes rows) and go on.
+constexpr const char* kNumericalFault =
+    "numerical fault: the model's output for this request held a NaN or an inf; the request ends here and its "
+    "session is dropped (other requests are not affected)";
 
 // b's drafts and steps added to a's (a request's decode slices)
 void add(DecodeEnd& a, const DecodeEnd& b) {
@@ -1249,6 +1257,11 @@ class Server {
     }
 
     // ---- the token, the next to feed; then the last chunk's tail drains
+    if (first.row[first_row].flags & model::ops::kSampNumerical) {
+      drain();
+      f.err = kNumericalFault;
+      return ended(f, fe::kError);
+    }
     const int32_t tok0 = first.row[first_row].token;
     tokens(f.rq, first, first_row);
     f.out.push_back(tok0);
@@ -1451,11 +1464,14 @@ class Server {
     ++f.slices;
     S->w = std::max(S->w, e.written);
     if (e.fed > 0) {  // the history: the token it started from, and the samples fed after it
-      S->hist.push_back(c.tokens[0]);
-      S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
+      S->hist.push_back(c.tokens[0]);  // (kEndNumerical: its row's token is not among the samples)
+      S->hist.insert(S->hist.end(), samples.begin(),
+                     samples.begin() + std::min<int>((int)samples.size(), std::max(0, e.fed - 1)));
     }
+    if (e.why == kEndNumerical) f.err = kNumericalFault;
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    return cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
+    return e.why == kEndNumerical ? fe::kError
+           : cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
            : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
            : e.why == kEndContext                          ? fe::kContext
            : (int)f.out.size() >= max_new                  ? fe::kLength
@@ -1562,11 +1578,14 @@ class Server {
         S[k]->w = std::max(S[k]->w, e[k].pos0 + x.fed);
       }
       if (x.fed > 0) {  // the history: the token it started from, and the samples fed after it
-        S[k]->hist.push_back(e[k].token);
-        S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
+        S[k]->hist.push_back(e[k].token);  // (kEndNumerical: its row's token is not among the samples)
+        S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(),
+                          samples[k].begin() + std::min<int>((int)samples[k].size(), std::max(0, x.fed - 1)));
       }
       const int max_new = (int)f.rq.h.max_new_tokens;
-      why[k] = cancel[k] || x.why == kEndCancel                ? fe::kCancelled
+      if (x.why == kEndNumerical) f.err = kNumericalFault;
+      why[k] = x.why == kEndNumerical                          ? fe::kError
+               : cancel[k] || x.why == kEndCancel              ? fe::kCancelled
                : x.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
                : x.why == kEndContext                          ? fe::kContext
                : (int)f.out.size() >= max_new                  ? fe::kLength
@@ -1634,13 +1653,14 @@ class Server {
   // requests held for the session go on.
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
-    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
+    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err ? f.err : "");
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
-    Session* S = (h.flags & fe::kFlagKeep) && !released ? find(h.session_id) : nullptr;
+    // an error's session (a numerical fault's state) is not kept: freed below, never a restart point
+    Session* S = (h.flags & fe::kFlagKeep) && !released && why != fe::kError ? find(h.session_id) : nullptr;
     if (S) thin(*S);
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;
@@ -1675,7 +1695,11 @@ class Server {
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
-                why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
+                why == fe::kStop        ? "stop"
+                : why == fe::kLength    ? "length"
+                : why == fe::kCancelled ? "cancelled"
+                : why == fe::kError     ? "error"
+                                        : "context",
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
     const Turn& u = f.tu;
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "

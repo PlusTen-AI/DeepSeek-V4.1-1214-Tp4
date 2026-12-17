@@ -303,6 +303,9 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
     for (int j = 0; j < kPer; ++j)
       if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
     picked[k] = __shfl_sync(0xffffffffu, s, be & 31);
+    // no finite key left (a row of NaN logits, never a finite one): a valid expert id with weight 0, so that the
+    // MoE kernels index no expert past E (the row's own output is NaN either way; other rows are untouched)
+    if (be == (1 << 30)) ids[k] = k;
   }
   // torch's order for this 6-value sum (4 threads at stride 4, then a shuffle tree with offsets
   // 2, 1), found with tests/probe_router_sum.py: it reproduces all reference weights

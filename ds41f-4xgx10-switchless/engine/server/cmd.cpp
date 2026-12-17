@@ -314,6 +314,10 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     bool stop = false;
     int u = 0;
     for (int j = 0; j < o.rows && !stop; ++j) {
+      if (o.row[j].flags & model::ops::kSampNumerical) {  // nothing from this row on: the request ends with an error
+        stop = true, e.why = kEndNumerical;
+        break;
+      }
       const int32_t t = o.row[j].token;
       if (on) on(e.sampled, o, j);
       ++e.sampled, ++u;
@@ -511,9 +515,10 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     wd.started = 0;
     g_t_wait.push_back(now_s());
     const int32_t t = o.row[0].token;
-    if (on) on(i, o, 0);
-    e.sampled = i + 1;
-    if (!c.ahead && i + 1 <= c.max_new && may_run(i + 1)) {  // diagnostics: launch only now
+    const bool bad = (o.row[0].flags & model::ops::kSampNumerical) != 0;  // not emitted nor counted: kEndNumerical
+    if (on && !bad) on(i, o, 0);
+    e.sampled = bad ? i : i + 1;
+    if (!c.ahead && !bad && i + 1 <= c.max_new && may_run(i + 1)) {  // diagnostics: launch only now
       bool stop = o.ctl != 0 || i + 1 >= c.max_new;
       for (int k = 0; k < c.n_stop; ++k) stop |= t == c.stop[k];
       if (!stop) launch(c.pos0 + i + 1, &t), ++launched;
@@ -521,7 +526,8 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     if (c.ahead && i + 1 < launched) m.engram_late(c.pos0 + i + 1, 1, &t);  // step i + 1 feeds t
     g_t_late.push_back(now_s());
     bool stop = false;
-    if (o.ctl) stop = true, e.why = kEndCancel;
+    if (bad) stop = true, e.why = kEndNumerical;
+    else if (o.ctl) stop = true, e.why = kEndCancel;
     for (int k = 0; !stop && k < c.n_stop; ++k)
       if (t == c.stop[k]) stop = true, e.why = kEndStop;
     if (!stop && i + 1 >= c.max_new) stop = true, e.why = kEndLength;
@@ -628,6 +634,12 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
           ++x.sampled;
         }
         live[k] = 0, ending[k] = 0, x.fed = launched[k];
+        continue;
+      }
+      if (o.row[r].flags & model::ops::kSampNumerical) {  // not emitted nor counted; a row queued behind still runs
+        ++x.sampled;  // stop() tells a queued row by launched > sampled, the count with this row's
+        stop(k, kEndNumerical);
+        --x.sampled;
         continue;
       }
       const int32_t t = o.row[r].token;
@@ -974,6 +986,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int u = 0;
       for (int j = 0; j < er && !stop; ++j) {
         const int r = r0 + j;
+        if (o.row[r].flags & model::ops::kSampNumerical) {  // nothing from this row on: the entry ends with an error
+          stop = true, d.why = kEndNumerical;
+          break;
+        }
         const int32_t t = o.row[r].token;
         if (on) on(k, o, r);
         ++d.sampled, ++u, ++stats.emitted;

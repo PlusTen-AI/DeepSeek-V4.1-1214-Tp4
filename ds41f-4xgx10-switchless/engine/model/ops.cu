@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 
 #include "common/check.h"
 #include "model/config.h"
@@ -30,12 +32,13 @@ __device__ float block_sum(float v, float* red) {
   return s;
 }
 
-__global__ void k_embed(const bf16* table, const int* tokens, bf16* x, float* pre_mix) {
+__global__ void k_embed(const bf16* table, const int* tokens, bf16* x, float* pre_mix, int fault) {
   const int r = blockIdx.x;
+  const bool nan = tokens[r] == fault;  // DSGB10_FAULT_TOKEN (tests only): this row's stream starts as NaN
   const uint4* src = reinterpret_cast<const uint4*>(table + (size_t)tokens[r] * kDim);
   uint4* dst = reinterpret_cast<uint4*>(x + (size_t)r * kHcDim);
   for (int i = threadIdx.x; i < kDim / 8; i += blockDim.x) {
-    const uint4 v = src[i];
+    const uint4 v = nan ? make_uint4(0x7FC07FC0u, 0x7FC07FC0u, 0x7FC07FC0u, 0x7FC07FC0u) : src[i];
 #pragma unroll
     for (int c = 0; c < kHc; ++c) dst[c * (kDim / 8) + i] = v;
   }
@@ -198,7 +201,15 @@ void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* d
 }
 
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s) {
-  k_embed<<<R, 256, 0, s>>>(table, tokens, x, pre_mix);
+  // DSGB10_FAULT_TOKEN=<id> (tests of the numerical fault path only, unset: none): a row fed this token starts from
+  // NaN, as a numerical fault in its first layer would; the request that holds it must end with an error alone
+  static const int fault = [] {
+    const char* v = std::getenv("DSGB10_FAULT_TOKEN");
+    if (!v || !*v) return -1;
+    std::fprintf(stderr, "ops: DSGB10_FAULT_TOKEN=%s: rows fed this token start as NaN (a test)\n", v);
+    return std::atoi(v);
+  }();
+  k_embed<<<R, 256, 0, s>>>(table, tokens, x, pre_mix, fault);
   CUDA_CHECK(cudaGetLastError());
 }
 

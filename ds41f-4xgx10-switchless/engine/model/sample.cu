@@ -340,8 +340,15 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       for (int r = 0; r < kRanks; ++r)
         if (better(all_[r].m, all_[r].mi, M, Mi)) M = all_[r].m, Mi = all_[r].mi;
       float Z = 0.f;
-      for (int r = 0; r < kRanks; ++r)
+      // numerical fault: a NaN logit makes its rank's partition sum NaN (expf of it), an inf one makes the max inf
+      // (and the sum NaN), all NaN leave the max at -inf; finite logits give 1 <= z <= kVocabPart. A rank whose logits
+      // are all -inf (the certified head's masked slices) has max -inf and z NaN too: not a fault, skipped as the sum
+      // skips it. Read here, once a row, off the logits' pass.
+      bool num_bad = !isfinite(M);
+      for (int r = 0; r < kRanks; ++r) {
+        num_bad |= all_[r].m > -INFINITY && !isfinite(all_[r].z);
         if (all_[r].z > 0.f) Z += all_[r].z * expf((all_[r].m - M) * invT);
+      }
       const float logZ = M * invT + logf(Z);
       int tok = Mi;
       float val = M, lp = M * invT - logZ;
@@ -420,6 +427,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           if (d != tok) tok = d, val = D, lp = D * invT - logZ;
         }
       }
+      // a numerical fault: token 0 (a valid id: a device chain feeds it to the next step's embedding and Engram), no
+      // exact rounds; the server ends the request with an error at this row and drops its session (serve.cpp)
+      if (num_bad) tok = 0, val = 0.f, lp = 0.f, fl = kSampNumerical, xneed = false;
       if (xneed) {  // its token comes from the rounds below
         X::begin(s_x[j], top_k, sp.top_p, T, logZ, sp.seed, pos, gum, kVocab);
         s_xn[j] = 1;
